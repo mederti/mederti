@@ -2,9 +2,10 @@ import { NextResponse } from "next/server";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import Anthropic from "@anthropic-ai/sdk";
 import { recordAiUsage } from "@/lib/ai/usage-log";
-import { cleanBrandNames } from "@/lib/brand";
+import { cleanBrand, cleanBrandNames } from "@/lib/brand";
 import { requireAdmin } from "@/lib/admin-auth";
-import { extractEventMarketExit } from "@/lib/event-brand";
+import { extractEventBrand, extractEventMarketExit } from "@/lib/event-brand";
+import { checkGrounding, fmtLongDate } from "@/lib/ai/so-what-grounding";
 import { scopeShortages, vaccineKeyFor } from "@/lib/vaccine-scope";
 
 export const dynamic = "force-dynamic";
@@ -12,8 +13,12 @@ export const dynamic = "force-dynamic";
 const ROUTE = "/api/drugs/[id]/so-what";
 const MODEL = process.env.ANTHROPIC_MODEL || "claude-sonnet-4-6";
 const TTL_MS = 12 * 60 * 60 * 1000; // 12h cache
+// Bump when the input/prompt/check changes so no instance serves a summary
+// written under the old rules (the cache is in-memory, so a deploy also
+// flushes it; the version guards against a long-lived warm instance).
+const PROMPT_VERSION = "v2-grounded";
 
-// In-memory cache keyed by drug_id (per server instance)
+// In-memory cache keyed by `${PROMPT_VERSION}:${drug_id}` (per server instance)
 const cache = new Map<string, { payload: SoWhatPayload; generated: number }>();
 
 interface SoWhatPayload {
@@ -42,7 +47,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   if (force && !(await requireAdmin())) force = false;
 
   if (!force) {
-    const c = cache.get(drugId);
+    const c = cache.get(`${PROMPT_VERSION}:${drugId}`);
     if (c && Date.now() - c.generated < TTL_MS) {
       return NextResponse.json({ ...c.payload, cached: true, generated_at: new Date(c.generated).toISOString() });
     }
@@ -110,17 +115,72 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
 
   // The regulator's own words for each active notice. Without them the model
   // only saw "discontinuation" and narrated a withdrawal as a "supply gap".
-  const noticeLines = active.slice(0, 6).map((s) => {
-    const exit = extractEventMarketExit(s.data_source_id, s.raw_data);
+  //
+  // Each notice is ONE product (a presentation), not a brand: TGA lists
+  // "Amoxil 250mg capsule" and "Amoxil Sugar Free Syrup" as two notices of
+  // one brand. Without product names the model counted notices as brands
+  // ("Two Australian brands leaving") — so the product name, its brand and
+  // pre-computed per-country brand/product counts are given explicitly.
+  // Dates are given in long form with the tense already resolved against
+  // today: with only an ISO date and no "today" the model wrote "by June
+  // 2025" for a registration that ended 5 June 2026.
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const brandOf = (s: ShortageRow): { product: string | null; brand: string | null } => {
+    const b = extractEventBrand(s.data_source_id, s.raw_data).brand_name;
+    if (!b) return { product: null, brand: null };
+    const product = b.replace(/\s+/g, " ").slice(0, 140);
+    const cleaned = cleanBrand(b, drug.generic_name);
+    const first = ((cleaned || b).split(/\s+/)[0] ?? "").replace(/[/\-,.]+$/, "");
+    // TGA writes "BRAND ingredient strength". A first word that recurs in the
+    // lowercase ingredient part ("TELMISARTAN/ AMLODIPINE VIATRIS … telmisartan")
+    // is a generic-named product, not a brand: leave its brand unknown rather
+    // than count "Telmisartan" as a brand.
+    const rest = b.slice(b.indexOf(" ") + 1);
+    const isGenericWord = !first || new RegExp(`\\b${first.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(rest.replace(/[A-Z]{2,}/g, ""));
+    if (isGenericWord) return { product, brand: null };
+    return { product, brand: first[0].toUpperCase() + first.slice(1).toLowerCase() };
+  };
+  const enriched = active.map((s) => ({ s, ...brandOf(s), exit: extractEventMarketExit(s.data_source_id, s.raw_data) }));
+  // Notices with a stated market-exit date first: they are the hardest facts.
+  const shown = [...enriched].sort((a, b) => Number(!!b.exit.withdrawal_date) - Number(!!a.exit.withdrawal_date)).slice(0, 8);
+  const noticeLines = shown.map(({ s, product, brand, exit }) => {
+    const wd = exit.withdrawal_date;
     const facts = [
       s.reason_category ?? "unknown",
-      exit.withdrawal_date ? `registration cancelled from ${exit.withdrawal_date}` : null,
+      product ? `product: "${product}"` : "product: not named by the regulator (ingredient-level notice)",
+      brand ? `brand: ${brand}` : null,
+      wd ? (wd <= todayIso ? `registration ENDED on ${fmtLongDate(wd)} (in the past)` : `registration ENDS on ${fmtLongDate(wd)} (in the future)`) : null,
       exit.regulator_impact ? `regulator impact rating: ${exit.regulator_impact}` : null,
       s.reason ? `reason: ${s.reason.slice(0, 160)}` : null,
       s.notes ? `notice text: ${s.notes.replace(/\s+/g, " ").slice(0, 320)}` : null,
     ].filter(Boolean);
     return `- ${s.country_code} (${s.severity}): ${facts.join(" | ")}`;
   });
+
+  // Per-country counts, computed here so the model never has to count.
+  const byCountry = new Map<string, typeof enriched>();
+  for (const e of enriched) byCountry.set(e.s.country_code, [...(byCountry.get(e.s.country_code) ?? []), e]);
+  const brandCounts: number[] = [];
+  const productCounts: number[] = [active.length, recentResolved, shortages.length];
+  const countryLines = [...byCountry.entries()].map(([cc, rows]) => {
+    const named = rows.filter((r) => r.brand);
+    const brands = [...new Set(named.map((r) => r.brand as string))];
+    const disc = rows.filter((r) => r.s.reason_category === "discontinuation").length;
+    productCounts.push(rows.length, disc);
+    const allNamed = named.length === rows.length && named.length > 0;
+    if (allNamed) brandCounts.push(brands.length);
+    return `- ${cc}: ${rows.length} active notice${rows.length === 1 ? "" : "s"} = ${rows.length} product${rows.length === 1 ? "" : "s"}`
+      + (disc ? ` (${disc} discontinued)` : "")
+      + (allNamed
+        ? `; distinct brands: ${brands.length} (${brands.join(", ")})`
+        : named.length
+        ? `; brands named on some notices (${brands.join(", ")}) but not all — do not state a brand count, count products`
+        : "; brands: not named by the regulator — do not state a brand count");
+    // Brand count is only offered when every notice in the market names a
+    // brand we can identify; otherwise any brand count would be a guess.
+  });
+  const allBrands = new Set(enriched.map((e) => e.brand).filter(Boolean));
+  if (allBrands.size && enriched.every((e) => e.brand)) brandCounts.push(allBrands.size);
 
   const teCodes = ((approvalsRes.data ?? []) as Array<{ te_code: string | null }>).map((a) => a.te_code).filter(Boolean);
 
@@ -135,15 +195,19 @@ ATC: ${drug.atc_code_full ?? "n/a"}
 WHO Essential Medicine: ${drug.who_essential_medicine ? "yes" : "no"}
 EU Critical Medicine: ${drug.critical_medicine_eu ? "yes" : "no"}
 
+TODAY: ${fmtLongDate(todayIso)}
+
 SHORTAGE STATE
 ==============
 Active shortages: ${active.length}
 Countries affected (active): ${countriesAffected.join(", ") || "none"}
 Worst severity: ${["", "low", "medium", "high", "critical"][worstSev] || "n/a"}
 Active reason categories: ${reasons.join(", ") || "none"}
-Resolved in last 90 days: ${recentResolved}
+Resolved in last 90 days (all countries combined): ${recentResolved}${recentResolved > 0 ? " — so never say nothing has resolved" : ""}
 Total shortage events on file: ${shortages.length}
-Active notices (verbatim regulator facts):
+Per-country breakdown (counts already computed — copy them, never recount):
+${countryLines.join("\n") || "(none)"}
+Active notices (verbatim regulator facts${active.length > shown.length ? `; ${shown.length} of ${active.length} shown` : ""}):
 ${noticeLines.join("\n") || "(none)"}
 
 REGULATORY (last 30 days + upcoming)
@@ -200,11 +264,18 @@ ${dataContext}
 Output JSON:
 
 {
-  "headline": "4-8 word noun phrase. Examples: 'A worsening cross-border shortage', 'Leaving the market in March', 'Stable supply, light pipeline'.",
+  "headline": "4-8 word noun phrase. Examples: 'A worsening cross-border shortage', 'Three products leaving Australia', 'Stable supply, light pipeline'.",
   "body": "ONE paragraph, 60-100 words, three sentences. (1) news. (2) telling fact. (3) implication. Active voice. Plain words. No deplorables.",
   "signal": "elevated" | "stable" | "improving" | "worsening",
   "confidence": "high" | "medium" | "low"
 }
+
+Counting and dates — hard rules:
+- Each notice is ONE product. A brand can have several products. Say "products" for notices; say "brands" ONLY using the "distinct brands" figure in the per-country breakdown. If it says 1 brand, it is one brand (e.g. "two Amoxil products", never "two brands").
+- Copy dates exactly as written above (day, month and year). Never change a year. Use the tense given: ENDED (past) → "ended on …"; ENDS (future) → "ends on …".
+- Every number you write must appear in the data above.
+- A notice withdraws a PRODUCT, not a brand. Say "two Amoxil products leave Australia", never "Amoxil exits the market" — other products of the same brand may still be sold.
+- The notices are NOT the full product register. Never claim what remains: no "the brand holds no other registrations", "no products left on the market", "the full range" or "still listed" — unless the notice text itself says so (e.g. "Alternative brands are available" may be repeated).
 
 Only state facts that appear in the data above — never add manufacturers, facilities, countries, inspections or trials that are not listed. A "discontinuation" is a withdrawal from the market, not a temporary gap: say when it takes effect if a date is given, and never imply the product will return.
 
@@ -219,44 +290,71 @@ PRODUCE text like:
 - "Cisplatin is short in nine countries, including Italy, France and Germany. The cause in most is reported as manufacturing failure, not demand. The European wholesale book will tighten further in the next 60 days."
 - "Amoxicillin supply is stable across the markets Mederti monitors. The last European shortage cleared in February. Buyers face no obvious near-term risk on this molecule."`;
 
-  const t0 = Date.now();
-  const response = await client.messages.create({
-    model: MODEL,
-    max_tokens: 600,
-    system: systemPrompt,
-    messages: [{ role: "user", content: userPrompt }],
-  });
+  const grounding = {
+    inputText: dataContext,
+    brandCounts,
+    productCounts,
+    countryCounts: [countriesAffected.length, Math.max(0, countriesAffected.length - 1)],
+    brands: [...allBrands] as string[],
+  };
 
-  const text = response.content
-    .filter((b) => b.type === "text")
-    .map((b) => (b as { text: string }).text)
-    .join("")
-    .trim()
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```\s*$/i, "")
-    .trim();
+  // Generate, then check the output against the input. One retry with the
+  // violations named; if the second draft still states a year, date or count
+  // the input does not hold, show nothing rather than a wrong summary.
+  const messages: Anthropic.MessageParam[] = [{ role: "user", content: userPrompt }];
+  let payload: SoWhatPayload | null = null;
+  let violations: string[] = [];
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const t0 = Date.now();
+    const response = await client.messages.create({
+      model: MODEL,
+      max_tokens: 600,
+      system: systemPrompt,
+      messages,
+    });
 
-  let payload: SoWhatPayload;
-  try {
-    payload = JSON.parse(text) as SoWhatPayload;
-  } catch {
+    const raw = response.content
+      .filter((b) => b.type === "text")
+      .map((b) => (b as { text: string }).text)
+      .join("")
+      .trim();
+    const text = raw
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```\s*$/i, "")
+      .trim();
+
+    let draft: SoWhatPayload;
+    try {
+      draft = JSON.parse(text) as SoWhatPayload;
+    } catch {
+      recordAiUsage({ route: ROUTE, model: MODEL, response, latency_ms: Date.now() - t0, status: "error", notes: "invalid_json" });
+      return NextResponse.json({ error: "AI returned invalid JSON" }, { status: 500 });
+    }
+
+    violations = checkGrounding(`${draft.headline ?? ""}\n${draft.body ?? ""}`, grounding);
     recordAiUsage({
       route: ROUTE,
       model: MODEL,
       response,
       latency_ms: Date.now() - t0,
-      status: "error",
-      notes: "invalid_json",
+      ...(violations.length ? { notes: `ungrounded_attempt_${attempt + 1}: ${violations.join("; ").slice(0, 400)}` } : {}),
     });
-    return NextResponse.json({ error: "AI returned invalid JSON" }, { status: 500 });
+    if (violations.length === 0) {
+      payload = draft;
+      break;
+    }
+    messages.push(
+      { role: "assistant", content: raw },
+      { role: "user", content: `Your draft states facts that are not in the data:\n${violations.map((v) => `- ${v}`).join("\n")}\nRewrite it. Use only the counts and dates exactly as given in the data. Output JSON only.` },
+    );
   }
 
-  recordAiUsage({
-    route: ROUTE,
-    model: MODEL,
-    response,
-    latency_ms: Date.now() - t0,
-  });
-  cache.set(drugId, { payload, generated: Date.now() });
+  if (!payload) {
+    // 200 with an error: the client renders nothing (honest absence, never a
+    // wrong figure). Not cached, so the next view tries again.
+    return NextResponse.json({ error: "AI summary withheld: failed grounding check", violations }, { status: 200 });
+  }
+
+  cache.set(`${PROMPT_VERSION}:${drugId}`, { payload, generated: Date.now() });
   return NextResponse.json({ ...payload, cached: false, generated_at: new Date().toISOString() });
 }

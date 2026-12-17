@@ -1,4 +1,5 @@
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
+import { ISSUE_LABEL, isLagging, judgeSource } from "@/lib/admin/source-status";
 
 /**
  * Aggregation pass for the CEO control centre (/admin/control-centre).
@@ -15,7 +16,6 @@ import { getSupabaseAdmin } from "@/lib/supabase/admin";
  * requireAdmin().
  */
 
-const STALE_GRACE_HOURS = 12;
 
 const COUNTRY_NAMES: Record<string, string> = {
   AU: "Australia", US: "United States", GB: "United Kingdom", CA: "Canada",
@@ -477,7 +477,7 @@ export async function getControlCentreData() {
     admin.from("user_watchlists").select("id", { count: "exact", head: true }),
     admin
       .from("data_sources")
-      .select("abbreviation, country_code, scrape_frequency_hours, last_scraped_at, is_active"),
+      .select("id, abbreviation, country_code, scrape_frequency_hours, last_scraped_at, is_active"),
     fetchAllProfiles(admin),
     fetchAllAuthUsers(admin),
     fetchTraffic(),
@@ -547,6 +547,7 @@ export async function getControlCentreData() {
 
   // ── Source freshness (active sources only) ──
   type SourceRow = {
+    id: string;
     abbreviation: string;
     country_code: string;
     scrape_frequency_hours: number | null;
@@ -555,17 +556,13 @@ export async function getControlCentreData() {
   };
   const sources = ((sourcesRes.data ?? []) as SourceRow[]).filter((s) => s.is_active);
   const freshnessDetail = sources.map((s) => {
-    const hours = s.last_scraped_at
-      ? (now - Date.parse(s.last_scraped_at)) / 3_600_000
-      : null;
-    const threshold = Math.max(s.scrape_frequency_hours ?? 24, 24) + STALE_GRACE_HOURS;
-    const status: "ok" | "stale" | "never" =
-      hours === null ? "never" : hours > threshold ? "stale" : "ok";
+    const j = judgeSource(s, now);
     return {
       abbreviation: s.abbreviation,
       country_code: s.country_code,
-      hours_since: hours === null ? null : Number(hours.toFixed(1)),
-      status,
+      hours_since: j.hours_since,
+      status: j.status,
+      issue_reason: j.issue?.reason ?? null,
     };
   });
   const freshness = {
@@ -573,6 +570,9 @@ export async function getControlCentreData() {
     ok: freshnessDetail.filter((s) => s.status === "ok").length,
     stale: freshnessDetail.filter((s) => s.status === "stale").length,
     never: freshnessDetail.filter((s) => s.status === "never").length,
+    // Stale for a verified upstream reason (gone / moved / blocked / needs
+    // credentials / down) — see lib/admin/source-status.ts.
+    known_issue: freshnessDetail.filter((s) => s.issue_reason !== null).length,
     buckets: {
       under_6h: freshnessDetail.filter((s) => s.hours_since !== null && s.hours_since < 6).length,
       h6_24: freshnessDetail.filter(
@@ -585,9 +585,14 @@ export async function getControlCentreData() {
         (s) => s.hours_since === null || s.hours_since >= 168,
       ).length,
     },
+    // Pipeline lag first (actionable by us), then known upstream issues.
     worst: freshnessDetail
       .filter((s) => s.status !== "ok")
-      .sort((a, b) => (b.hours_since ?? Infinity) - (a.hours_since ?? Infinity))
+      .sort(
+        (a, b) =>
+          Number(isLagging(b.status)) - Number(isLagging(a.status)) ||
+          (b.hours_since ?? Infinity) - (a.hours_since ?? Infinity),
+      )
       .slice(0, 8),
   };
 
@@ -672,6 +677,14 @@ export async function getControlCentreData() {
     });
   }
   for (const s of freshness.worst.slice(0, 5)) {
+    if (s.issue_reason) {
+      alerts.push({
+        severity: "warning",
+        title: `${s.abbreviation} (${s.country_code}): ${ISSUE_LABEL[s.status]}`,
+        detail: s.issue_reason,
+      });
+      continue;
+    }
     alerts.push({
       severity: s.status === "never" ? "warning" : "serious",
       title: `${s.abbreviation} (${s.country_code}) ${s.status === "never" ? "has never reported" : "is stale"}`,

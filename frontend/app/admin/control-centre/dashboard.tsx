@@ -266,6 +266,9 @@ export default function ControlCentreDashboard({
               <p className="cc-cap">
                 {fmt(data.freshness.ok)}/{fmt(data.freshness.total)} active sources fresh ·{" "}
                 {fmt(data.freshness.stale)} stale · {fmt(data.freshness.never)} never reported
+                {data.freshness.known_issue > 0 && (
+                  <> · {fmt(data.freshness.known_issue)} known upstream issue</>
+                )}
               </p>
               <HBars color="#0fa676" max={data.freshness.total}
                 rows={[
@@ -275,9 +278,10 @@ export default function ControlCentreDashboard({
                   { name: "> 7 d / dark", value: data.freshness.buckets.over_7d_or_dark },
                 ]} />
               <p className="cc-note">
-                Caveat: driven by <code>data_sources.last_scraped_at</code>, which not all
-                scrapers update — &ldquo;never reported&rdquo; can mean the tracking column is
-                unwired, not that the source is dead. See{" "}
+                Driven by <code>data_sources.last_scraped_at</code>, which scrapers update
+                only on a non-failed run. Sources stale for a verified upstream reason
+                (source gone or moved, blocked, needs credentials, upstream down) are counted
+                separately, with the reason, on{" "}
                 <Link href="/admin/freshness" className="cc-link">freshness detail</Link>.
               </p>
             </div>

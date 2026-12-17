@@ -63,7 +63,9 @@ import json
 import os
 import pkgutil
 import sys
+import time
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -79,7 +81,7 @@ from backend.utils.vaccine_types import NOT_A_VACCINE, event_vaccine_type, is_va
 
 NEW = "NEW::"           # prefix of a synthetic id for a drug row the resolver would create
 OPEN = ("active", "anticipated", "stale")
-MAX_PAYLOADS = 40       # distinct stored payloads replayed per source (newest first)
+MAX_PAYLOADS = 400      # distinct stored payloads replayed per source (newest first): all retained
 # (table, column) pairs that reference shortage_events.id (as dedupe_snapshot_shortages)
 REFS = [
     ("shortage_status_log", "shortage_event_id"),
@@ -236,10 +238,14 @@ def _sid(drug_id: str, source_id: str, cc: str, start: str, product: str | None)
     return hashlib.md5(raw.encode()).hexdigest()
 
 
+def _raw_key(raw: dict | None) -> str:
+    """A notice's identity by content: its raw record, minus what upsert() adds."""
+    return json.dumps({k: v for k, v in (raw or {}).items()
+                       if k not in ("start_date_basis", "start_date_basis_detail")}, sort_keys=True, default=str)
+
+
 def _same_raw(ev: dict, row: dict) -> bool:
-    strip = lambda d: {k: v for k, v in (d or {}).items() if k not in ("start_date_basis", "start_date_basis_detail")}
-    return json.dumps(strip(ev.get("raw_record")), sort_keys=True, default=str) == \
-        json.dumps(strip(row.get("raw_data")), sort_keys=True, default=str)
+    return _raw_key(ev.get("raw_record")) == _raw_key(row.get("raw_data"))
 
 
 class Planner:
@@ -255,6 +261,10 @@ class Planner:
                            .eq("data_source_id", self.sid).order("id"))
         self.by_sid = {r["shortage_id"]: r for r in self.rows}
         self.by_id = {r["id"]: r for r in self.rows}
+        self.by_raw: dict[str, list[dict]] = defaultdict(list)
+        for r in self.rows:
+            self.by_raw[_raw_key(r.get("raw_data"))].append(r)
+        self._may: dict[str, bool] = {}
         self._candidates: dict[str, list[str]] = {}
         self.matches: dict[str, dict] = {}      # row id → what the fixed resolver says it is
         self.live_events: list[dict] = []       # newest readable payload's changed events
@@ -292,16 +302,21 @@ class Planner:
             self._replay_events(events, is_latest, meta["scraped_at"])
 
     def _replay_events(self, events: list[dict], is_latest: bool, scraped_at: str) -> None:
+        # Every event the guards can touch — also those whose drug does not
+        # change today: older copies of them may sit on a row an earlier,
+        # drifted prefix pick chose (Health Canada hepatitis B notices on the
+        # hepatitis A row), and they move to the same place.
         changed = []
         for ev in events:
             name = ev.get("generic_name") or ""
-            if not name.strip() or not may_change(name, self.typed):
+            if name not in self._may:
+                self._may[name] = bool(name.strip()) and may_change(name, self.typed)
+            if not self._may[name]:
                 continue
             new_id = self.new_s._find_or_create_drug(name, ev.get("brand_names"))
             with old_resolver():
                 old_id = self.old_s._find_or_create_drug(name, ev.get("brand_names"))
-            if new_id != old_id:
-                changed.append((ev, old_id, new_id))
+            changed.append((ev, old_id, new_id))
         if not changed:
             return
 
@@ -317,15 +332,28 @@ class Planner:
         for ev, old_id, new_id in changed:
             given = ev.get("start_date")
             product = self.old_s._event_product(ev)
-            hits = []
-            for d in cand_of[id(ev)]:
+            cands = set(cand_of[id(ev)]) | {new_id}
+            hits = {}
+            for d in cands:
                 carried = carry.get(d) if (self.cls.SNAPSHOT_IDENTITY or not given) else None
                 row = self.by_sid.get(_sid(d, self.sid, self.cc, carried or given or today, product))
                 if row:
-                    hits.append(row)
+                    hits[row["id"]] = row
+            # By content too: a carried-forward start date has moved on since
+            # an older payload was stored, so its id no longer recomputes.
+            for row in self.by_raw.get(_raw_key(ev.get("raw_record")), []):
+                if row["drug_id"] in cands:
+                    hits[row["id"]] = row
+            hits = list(hits.values())
+            if old_id == new_id and all(r["drug_id"] == new_id for r in hits):
+                continue                    # nothing misfiled for this notice
             if is_latest:
+                carried = carry.get(old_id) if (self.cls.SNAPSHOT_IDENTITY or not given) else None
+                old_sid = _sid(old_id, self.sid, self.cc, carried or given or today, product)
                 self.live_events.append({"ev": ev, "old_id": old_id, "new_id": new_id, "product": product,
-                                         "row_ids": [r["id"] for r in hits]})
+                                         "row_ids": [r["id"] for r in hits],
+                                         # would today's code insert it too? (baseline)
+                                         "inserts_before_fix": old_sid not in self.by_sid})
             if not hits:
                 self.stats["latest_changed_not_stored" if is_latest else "older_changed_not_stored"] += 1
             for row in hits:
@@ -379,6 +407,11 @@ class Planner:
                     "event_vaccine_type": row.get("vaccine_type") or event_vaccine_type(row.get("raw_data")),
                     "live": m["live"], "current_pick": m["current_pick"],
                     "payload_scraped_at": m["payload_scraped_at"],
+                    # for a drop: is it byte-for-byte the keeper's notice? (else a
+                    # later re-publication, or a second product the source's
+                    # identity cannot tell apart — review in the manifest)
+                    "raw_identical": None if m is keep_move else
+                        _raw_key(row.get("raw_data")) == _raw_key(self.by_id[keeper_id].get("raw_data")),
                 })
         return out
 
@@ -409,6 +442,10 @@ class Planner:
                 out["live_events_upsert_onto_existing"] += 1
             elif not le["row_ids"]:
                 out["live_events_new_notice"] += 1      # not stored today either: a normal insert
+            elif le["inserts_before_fix"]:
+                # e.g. an undated Romanian notice: normalize() stamps today, so
+                # it mints a row every run with or without this fix.
+                out["live_events_insert_also_before_fix"] += 1
             elif all(r in claimed and claimed[r] != new_id for r in le["row_ids"]):
                 # Its only stored row was shared with another notice (same old
                 # id) and holds that notice: this one was never stored on its
@@ -425,56 +462,77 @@ class Planner:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def plan_one(sid: str, label: str, max_payloads: int) -> dict:
+    """Plan one source in its own process (old_resolver() patches module
+    globals, so sources run in processes, not threads)."""
+    load_dotenv()
+    db = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"])
+    cls = scraper_classes().get(sid)
+    if not cls:
+        return {"label": label, "skipped": "no BaseScraper class"}
+    if "_find_or_create_drug" in cls.__dict__ or "upsert" in cls.__dict__:
+        return {"label": label, "skipped": f"{cls.__name__} has its own resolver/upsert (no prefix tier)"}
+    last = None
+    for attempt in range(4):            # transient Supabase resets / timeouts: retry the source
+        try:
+            pl = Planner(db, ReadOnlyDB(db), cls, typed_vaccine_prefixes(db))
+            pl.replay(max_payloads)
+            acts = pl.actions()
+            chk = pl.duplicate_check(acts)
+            break
+        except Exception as exc:
+            last = exc
+            time.sleep(10 * (attempt + 1))
+            db = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"])
+    else:
+        return {"label": label, "error": f"{last!r}"[:300]}
+    lines = []
+    if acts or pl.live_events:
+        lines.append(f"── {label} ({cls.__name__}) payload {pl.payload}: "
+                     f"{dict(Counter(a['action'] for a in acts))} checks {dict(chk)} {dict(pl.stats)}")
+        lines += [f"   DUP RISK: {le['ev'].get('generic_name')!r} start {le['ev'].get('start_date')}"
+                  for le in pl.live_events if le.get("dup")]
+    return {"label": label, "actions": acts, "checks": dict(chk), "lines": lines,
+            "skipped": None if pl.payload else "no readable stored payload",
+            "per_source": {"payload": pl.payload, "stats": dict(pl.stats), "checks": dict(chk)}}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--execute", action="store_true")
     ap.add_argument("--sources", help="comma list of data_sources abbreviation or id (default: every shortage scraper)")
     ap.add_argument("--max-payloads", type=int, default=MAX_PAYLOADS)
+    ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--manifest", default=None)
     args = ap.parse_args()
     load_dotenv()
     db = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"])
-    ro = ReadOnlyDB(db)
 
-    classes = scraper_classes()
     sources = db.table("data_sources").select("id, abbreviation").execute().data
     abbr = {s["id"]: s["abbreviation"] for s in sources}
     if args.sources:
         wanted = {x.strip() for x in args.sources.split(",")}
         ids = [s["id"] for s in sources if s["id"] in wanted or s["abbreviation"] in wanted]
     else:
-        ids = sorted(classes)
-    typed_names = typed_vaccine_prefixes(db)
+        ids = sorted(scraper_classes())
 
-    actions, skipped, per_source, checks = [], {}, {}, Counter()
-    for sid in ids:
-        cls = classes.get(sid)
-        if not cls:
-            skipped[abbr.get(sid, sid)] = "no BaseScraper class"
-            continue
-        if "_find_or_create_drug" in cls.__dict__ or "upsert" in cls.__dict__:
-            skipped[abbr.get(sid, sid)] = f"{cls.__name__} has its own resolver/upsert (no prefix tier)"
-            continue
-        try:
-            pl = Planner(db, ro, cls, typed_names)
-            pl.replay(args.max_payloads)
-            acts = pl.actions()
-            chk = pl.duplicate_check(acts)
-        except Exception as exc:
-            skipped[abbr.get(sid, sid)] = f"error: {exc!r}"[:300]
-            print(f"── {abbr.get(sid, sid)}: ! {skipped[abbr.get(sid, sid)]}")
-            continue
-        if not pl.payload:
-            skipped[abbr.get(sid, sid)] = "no readable stored payload"
-        if acts or pl.live_events:
-            print(f"── {abbr.get(sid, sid)} ({cls.__name__}) payload {pl.payload}: "
-                  f"{Counter(a['action'] for a in acts)} checks {dict(chk)} {dict(pl.stats)}")
-            for le in pl.live_events:
-                if le.get("dup"):
-                    print(f"   DUP RISK: {le['ev'].get('generic_name')!r} start {le['ev'].get('start_date')}")
-        per_source[abbr.get(sid, sid)] = {"payload": pl.payload, "stats": dict(pl.stats), "checks": dict(chk)}
-        checks += chk
-        actions += acts
+    actions, skipped, errors, per_source, checks = [], {}, {}, {}, Counter()
+    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+        futures = {pool.submit(plan_one, sid, abbr.get(sid, sid), args.max_payloads): sid for sid in ids}
+        for fut in as_completed(futures):
+            r = fut.result()
+            for line in r.get("lines", []):
+                print(line, flush=True)
+            if r.get("error"):
+                errors[r["label"]] = r["error"]
+                print(f"── {r['label']}: ! planning failed: {r['error']}", flush=True)
+            if r.get("skipped"):
+                skipped[r["label"]] = r["skipped"]
+            if "per_source" in r:
+                per_source[r["label"]] = r["per_source"]
+                checks += Counter(r["checks"])
+                actions += r["actions"]
+    actions.sort(key=lambda a: (a["source"], a["row_id"]))
 
     new_drugs = sorted({a["to_drug"] for a in actions if a["action"] == "move" and a["to_drug"].startswith(NEW)})
     moves = [a for a in actions if a["action"] == "move"]
@@ -484,11 +542,12 @@ def main() -> None:
         "moves": len(moves), "drop_duplicates": len(drops),
         "moves_open": sum(a["status"] in OPEN for a in moves),
         "drops_open": sum(a["status"] in OPEN for a in drops),
+        "drops_raw_identical_to_keeper": sum(bool(a["raw_identical"]) for a in drops),
         "moves_by_source_status": dict(sorted(Counter(f"{abbr.get(a['source_id'])}:{a['status']}" for a in moves).items())),
         "drops_by_source_status": dict(sorted(Counter(f"{abbr.get(a['source_id'])}:{a['status']}" for a in drops).items())),
         "moves_from_newest_payload": sum(a["live"] for a in moves),
         "drug_rows_to_create": len(new_drugs),
-        "checks": dict(checks), "skipped_sources": skipped,
+        "checks": dict(checks), "skipped_sources": skipped, "planning_errors": errors,
     }
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     manifest = Path(args.manifest or f"logs/repair_vaccine_misfiling_{stamp}.json")
@@ -498,6 +557,9 @@ def main() -> None:
     print(json.dumps(summary, indent=1, default=str, ensure_ascii=False))
     print(f"Manifest: {manifest}")
 
+    if errors:
+        print(f"\nREFUSING to execute: {len(errors)} source(s) could not be planned — re-run.")
+        return
     if checks.get("DUPLICATE_RISK"):
         print("\nREFUSING to execute: some newest-payload events would still insert a duplicate.")
         return

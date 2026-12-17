@@ -72,7 +72,8 @@ class Actions(unittest.TestCase):
 class DuplicateCheck(unittest.TestCase):
     def _live(self, name_id, start, row_ids):
         return {"ev": {"generic_name": "x", "start_date": start}, "old_id": "hib-row",
-                "new_id": name_id, "product": None, "row_ids": row_ids}
+                "new_id": name_id, "product": None, "row_ids": row_ids,
+                "inserts_before_fix": False}
 
     def test_moved_notice_upserts_onto_moved_row(self):
         to = NEW + "Vaccin Gripal Inactivat"

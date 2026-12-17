@@ -26,6 +26,74 @@ from __future__ import annotations
 import re
 import unicodedata
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Is this text a vaccine at all? (shared by scripts/classify_vaccines.py and
+# the scrapers' drug resolver, utils/drug_resolution.py)
+# ─────────────────────────────────────────────────────────────────────────────
+# "vaccine" in the languages our sources publish in. Stems, matched anywhere
+# in the text, so declensions match (vaccino, vacunas, vakcína, cepivo...).
+_VACCINE_WORDS = [
+    r"vaccin",            # en/fr/nl/it/ro/da/sv (vaccine, vaccin, vaccino)
+    r"vacun",             # es
+    r"vacin",             # pt (vacina)
+    r"impfstoff",         # de
+    r"vakzin",            # de (Vakzine)
+    r"vakc",              # cs/sk/hu/lt/lv (vakcína, vakcina)
+    r"vaksin",            # no/tr/id (vaksine, vaksin)
+    r"cepiv",             # sl (cepivo), hr (cjepivo)
+    r"rokote",            # fi
+    r"olt[óo]anyag",      # hu
+    r"szczepion",         # pl
+    r"b[óo]luefni",       # is
+    r"εμβ[όο]λι",         # el
+    r"疫苗", r"ワクチン", r"백신",
+    r"\btoxoid", r"toxo[iï]de", r"toksoid", r"tossoid",  # tetanus/diphtheria toxoid
+]
+NAME_RE = re.compile("|".join(_VACCINE_WORDS), re.I)
+
+# Brands whose records often carry no vaccine word at all (e.g. a generic name
+# of "Pertactin" with brand "Boostrix"). Word-bounded, lowercase.
+_BRANDS = [
+    "boostrix", "infanrix", "pediarix", "pentacel", "vaxelis", "hexyon", "hexaxim",
+    "hexacima", "tetraxim", "repevax", "revaxis", "adacel", "daptacel", "quadracel",
+    "kinrix", "tdvax", "tenivac", "gardasil", "cervarix", "prevenar", "prevnar",
+    "pneumovax", "vaxneuvance", "synflorix", "capvaxive", "apexxnar", "fluarix",
+    "fluad", "vaxigrip", "vaxigriptetra", "influvac", "flucelvax", "fluenz", "flumist",
+    "efluelda", "fluzone", "supemtek", "flublok", "afluria", "engerix", "twinrix",
+    "havrix", "vaqta", "avaxim", "epaxal", "heplisav", "fendrix", "hbvaxpro",
+    "recombivax", "prehevbri", "alpharix", "priorix", "m-m-rvaxpro", "m-m-r", "mmrvaxpro", "proquad",
+    "varivax", "varilrix", "zostavax", "shingrix", "bexsero", "trumenba", "menveo",
+    "nimenrix", "menquadfi", "menactra", "penbraya", "rotarix", "rotateq",
+    "imovax", "rabipur", "verorab", "rabavert", "stamaril", "yf-vax", "typhim",
+    "vivotif", "typherix", "dukoral", "vaxchora", "ixiaro", "qdenga", "dengvaxia",
+    "comirnaty", "spikevax", "nuvaxovid", "vaxzevria", "jcovden", "vidprevtyn",
+    "bimervax", "abrysvo", "arexvy", "mresvia", "encepur", "fsme-immun", "ticovac",
+    "ixchiq", "vimkunya", "jynneos", "imvanex", "imvamune", "zabdeno", "mvabea",
+    "ervebo", "q-vax", "procomvax", "comvax", "act-hib", "hiberix", "pedvaxhib",
+    "menitorix", "polio sabin", "ipol", "bcg vaccine",
+]
+BRAND_RE = re.compile(r"(?<![a-z0-9])(" + "|".join(re.escape(b) for b in _BRANDS) + r")(?![a-z0-9])", re.I)
+
+# Look-alikes that match the rules above but are not vaccines.
+EXCLUDE_RE = re.compile(
+    r"oncotice|\btice\b|bcg[- ]?medac|intravesi|blase|bladder|"     # BCG immunotherapy
+    r"nirsevim|beyfortus|palivizum|synagis|clesrovim|enflonsia|"   # RSV antibodies
+    r"immunglobulin|immunoglobulin|antitoxin|"
+    r"vaccinotox|vaccininum|vaccinoclenz|vaccinium",               # homeopathic, bilberry/cranberry
+    re.I,
+)
+
+
+def is_vaccine_text(text: str | None) -> bool:
+    """True when a name reads as a vaccine: a vaccine word or a curated vaccine
+    brand, and none of the look-alike exclusions. Name-only version of
+    classify_vaccines.classify() (no ATC / WHO EML evidence on a bare name)."""
+    text = text or ""
+    if EXCLUDE_RE.search(text):
+        return False
+    return bool(NAME_RE.search(text) or BRAND_RE.search(text))
+
+
 # key → English display name
 TYPE_NAMES: dict[str, str] = {
     "dtap-ipv-hib-hepb": "Diphtheria, tetanus, pertussis, polio, Hib and hepatitis B vaccine (hexavalent)",

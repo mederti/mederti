@@ -35,6 +35,7 @@ import httpx
 from supabase import Client
 
 from backend.utils.db import get_supabase_client
+from backend.utils.drug_resolution import prefix_first_word, prefix_match_allowed
 from backend.utils.logger import get_logger
 from backend.utils.retry import with_exponential_backoff
 
@@ -492,17 +493,28 @@ class BaseScraper(ABC):
 
         # 2. Prefix / first-word match
         #    Handles multi-salt names like "amoxicillin trihydrate" or
-        #    "amoxicillin; clavulanate potassium"
-        first_word = normalised.split()[0].rstrip(";,")
-        if len(first_word) >= 4:  # avoid noise matches on very short tokens
+        #    "amoxicillin; clavulanate potassium". Never on a generic first
+        #    word ("Vaccino …", "Virus …") and never across vaccine types —
+        #    see backend/utils/drug_resolution.py. A refused match falls
+        #    through to auto-create, like any drug not yet in the registry.
+        first_word = prefix_first_word(normalised)
+        if first_word:
             result = (
                 self.db.table("drugs")
-                .select("id, generic_name")
+                .select("id, generic_name, vaccine_type")
                 .ilike("generic_name_normalised", f"{first_word}%")
                 .limit(5)
                 .execute()
             )
-            if result.data:
+            if result.data and not prefix_match_allowed(normalised, result.data[0]):
+                self.log.info(
+                    "Prefix match refused — different vaccine type",
+                    extra={
+                        "query":   normalised,
+                        "refused": result.data[0].get("generic_name"),
+                    },
+                )
+            elif result.data:
                 matched = result.data[0]
                 self.log.debug(
                     "Drug matched by prefix",

@@ -6,12 +6,6 @@
     "reason": "HSA removed the post-registration actions listing (404). Singapore publishes no medicine shortage list, so there is nothing to switch to.",
     "since": "2026-05-22"
   },
-  "10000000-0000-0000-0000-000000000043": {
-    "source": "SFDA",
-    "kind": "source_moved",
-    "reason": "SFDA retired the Excel export and JSON search API (404) and the English list returns 500. The list is still published at /ar/currentlyInShortageList (paged HTML with per-product detail pages); the scraper needs rebuilding against it. No Saudi rows have ever reached the database.",
-    "since": "2026-08-07"
-  },
   "10000000-0000-0000-0000-000000000002": {
     "source": "HC",
     "kind": "needs_credentials",

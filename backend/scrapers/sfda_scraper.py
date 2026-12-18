@@ -32,7 +32,8 @@ registrations of one molecule that went short on the same day stay two rows.
 
 Request volume: 72 list pages + ~690 generic pages + ~1,650 product pages.
 SFDA answers in 3–7 s a page, so the crawl uses 3 workers with a shared
-minimum gap between requests (≤ ~1 req/s overall) and takes ~45 min. It runs
+minimum gap between requests (≤ ~1 req/s overall) and takes ~45 min, plus up
+to two retry rounds (2 and 10 min cooldowns) for pages SFDA 500'd. It runs
 WEEKLY (railway/shortage_cron_daily/run.py), not daily.
 
 The list is the complete current list, so RECONCILE_ABSENT closes open SA rows
@@ -163,7 +164,8 @@ class SFDAScraper(BaseScraper):
     # SFDA has bursts of 500s / half-rendered pages lasting minutes (dry run
     # 2026-12-17: 34 pages 500'd for 4 attempts in one 10-min window, all fine
     # when re-fetched later). Failed pages get a second pass after a cooldown.
-    RETRY_COOLDOWN_S: float = 120.0
+    # Live run 2: 20 pages still failed after one 120 s pass, so two rounds.
+    RETRY_COOLDOWNS_S: tuple[float, ...] = (120.0, 600.0)
 
     DEFAULT_HEADERS = {
         **BaseScraper.DEFAULT_HEADERS,
@@ -220,16 +222,19 @@ class SFDAScraper(BaseScraper):
         crawl failures (label(item) names them)."""
         with ThreadPoolExecutor(max_workers=self.WORKERS) as pool:
             results = list(pool.map(fn, items))
-        failed = [i for i, r in enumerate(results) if r is None]
-        if failed:
+        for cooldown in self.RETRY_COOLDOWNS_S:
+            failed = [i for i, r in enumerate(results) if r is None]
+            if not failed:
+                break
             self.log.info("SFDA retry pass", extra={"what": label(items[failed[0]]).split(":")[0],
-                                                    "count": len(failed), "cooldown_s": self.RETRY_COOLDOWN_S})
-            time.sleep(self.RETRY_COOLDOWN_S)
+                                                    "count": len(failed), "cooldown_s": cooldown})
+            time.sleep(cooldown)
             for i in failed:
                 results[i] = fn(items[i])
-                if results[i] is None:
-                    self._failures.append(label(items[i]))
-                    self.log.warning("SFDA page failed after retry pass", extra={"page": label(items[i])})
+        for i, r in enumerate(results):
+            if r is None:
+                self._failures.append(label(items[i]))
+                self.log.warning("SFDA page failed after retry passes", extra={"page": label(items[i])})
         return results
 
     # ─────────────────────────────────────────────────────────────────────

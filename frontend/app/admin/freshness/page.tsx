@@ -6,6 +6,7 @@ import { Shield, LogIn, RefreshCw, AlertTriangle, CheckCircle2, Clock } from "lu
 import { createBrowserClient } from "@/lib/supabase/client";
 import SiteNav from "@/app/components/landing-nav";
 import SiteFooter from "@/app/components/site-footer";
+import { ISSUE_LABEL, type FreshnessStatus, type SourceIssue } from "@/lib/admin/source-status";
 
 interface SourceFreshness {
   abbreviation: string;
@@ -14,7 +15,8 @@ interface SourceFreshness {
   scrape_frequency_hours: number;
   last_scraped_at: string | null;
   hours_since_scrape: number | null;
-  status: "ok" | "stale" | "never";
+  status: FreshnessStatus;
+  issue?: SourceIssue | null;
   last_error?: { error: string; at: string } | null;
 }
 
@@ -57,6 +59,7 @@ interface FreshnessResponse {
     ok: number;
     stale: number;
     never_scraped: number;
+    known_issue?: number;
     polluted_drug_count: number | null;
     recent_shortages_48h: number;
   };
@@ -71,10 +74,22 @@ const SEV_COLOR: Record<Severity, { fg: string; bg: string; label: string }> = {
   error: { fg: "#dc2626", bg: "#fee2e2", label: "error" },
 };
 
-const STATUS_COLOR: Record<SourceFreshness["status"], { fg: string; bg: string; label: string }> = {
-  ok:    { fg: "#0fa676", bg: "#e8f6f0", label: "ok" },
-  stale: { fg: "#dc2626", bg: "#fee2e2", label: "stale" },
-  never: { fg: "#b45309", bg: "#fef3c7", label: "never" },
+// Red/amber = our pipeline is behind (act on these). Grey/violet = stale for
+// a verified upstream reason, shown with that reason instead of "stale".
+const STATUS_COLOR: Record<FreshnessStatus, { fg: string; bg: string; label: string }> = {
+  ok:                { fg: "#0fa676", bg: "#e8f6f0", label: ISSUE_LABEL.ok },
+  stale:             { fg: "#dc2626", bg: "#fee2e2", label: ISSUE_LABEL.stale },
+  never:             { fg: "#b45309", bg: "#fef3c7", label: ISSUE_LABEL.never },
+  upstream_down:     { fg: "#b45309", bg: "#fef3c7", label: ISSUE_LABEL.upstream_down },
+  needs_credentials: { fg: "#6d28d9", bg: "#ede9fe", label: ISSUE_LABEL.needs_credentials },
+  source_moved:      { fg: "#6d28d9", bg: "#ede9fe", label: ISSUE_LABEL.source_moved },
+  blocked:           { fg: "#475569", bg: "#f1f5f9", label: ISSUE_LABEL.blocked },
+  source_gone:       { fg: "#475569", bg: "#f1f5f9", label: ISSUE_LABEL.source_gone },
+};
+
+const STATUS_ORDER: Record<FreshnessStatus, number> = {
+  stale: 0, never: 1, upstream_down: 2, needs_credentials: 3,
+  source_moved: 4, blocked: 5, source_gone: 6, ok: 7,
 };
 
 const formatHours = (h: number | null): string => {
@@ -232,6 +247,11 @@ export default function AdminFreshnessPage() {
                 color={data.summary.never_scraped > 0 ? "#b45309" : undefined}
               />
               <SummaryCard
+                label="Known upstream issue"
+                value={data.summary.known_issue ?? 0}
+                color={(data.summary.known_issue ?? 0) > 0 ? "#6d28d9" : undefined}
+              />
+              <SummaryCard
                 label="Polluted drug rows"
                 value={data.summary.polluted_drug_count ?? "?"}
                 color={
@@ -269,8 +289,7 @@ export default function AdminFreshnessPage() {
                   {data.sources
                     .slice()
                     .sort((a, b) => {
-                      const order = { stale: 0, never: 1, ok: 2 } as const;
-                      return order[a.status] - order[b.status];
+                      return STATUS_ORDER[a.status] - STATUS_ORDER[b.status];
                     })
                     .map((s) => (
                       <tr key={s.abbreviation} style={{ borderBottom: "1px solid #f1f5f9" }}>
@@ -291,6 +310,20 @@ export default function AdminFreshnessPage() {
                               }}
                             >
                               Last run failed: {s.last_error.error}
+                            </div>
+                          )}
+                          {s.issue && (
+                            <div
+                              style={{
+                                fontSize: 11,
+                                fontWeight: 400,
+                                color: "#64748b",
+                                maxWidth: 460,
+                                marginTop: 2,
+                                lineHeight: 1.4,
+                              }}
+                            >
+                              {s.issue.reason} <span style={{ color: "#94a3b8" }}>(since {s.issue.since})</span>
                             </div>
                           )}
                         </Td>

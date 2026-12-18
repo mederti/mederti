@@ -1,0 +1,42 @@
+{
+  "_comment": "Sources that are stale for a verified upstream reason. Read by frontend/lib/admin/source-status.ts (admin freshness + control centre) and backend/health/detectors.py (daily data-quality check). Keyed by data_sources.id. A fresh source is always 'ok' regardless of this file; upstream_down entries stop applying after review_by. Delete an entry once its source recovers.",
+  "10000000-0000-0000-0000-000000000022": {
+    "source": "HSA-SG",
+    "kind": "source_gone",
+    "reason": "HSA removed the post-registration actions listing (404). Singapore publishes no medicine shortage list, so there is nothing to switch to.",
+    "since": "2026-05-22"
+  },
+  "10000000-0000-0000-0000-000000000002": {
+    "source": "HC",
+    "kind": "needs_credentials",
+    "reason": "The CSV export is behind Cloudflare. The scraper uses the healthproductshortages.ca API, which needs HC_DSC_EMAIL and HC_DSC_PASSWORD (a free account) set on Railway.",
+    "since": "2026-09-13"
+  },
+  "10000000-0000-0000-0000-000000000112": {
+    "source": "VVKT",
+    "kind": "blocked",
+    "reason": "vvkt.lrv.lt answers every request with a Cloudflare JavaScript challenge (403). No Lithuanian data has ever been collected.",
+    "since": "2026-07-02"
+  },
+  "10000000-0000-0000-0000-000000000052": {
+    "source": "CDSCO",
+    "kind": "upstream_down",
+    "reason": "cdscoonline.gov.in does not answer (TCP timeout) from Australia or the US; every run since 2026-11-16 failed this way. The main cdsco.gov.in site is up.",
+    "since": "2026-11-16",
+    "review_by": "2027-01-15"
+  },
+  "10000000-0000-0000-0000-000000000106": {
+    "source": "ALMBIH",
+    "kind": "upstream_down",
+    "reason": "lijekovi.almbih.gov.ba times out from Australia and the US (the agency's main site is up). Last good run 2026-12-09.",
+    "since": "2026-12-16",
+    "review_by": "2027-01-15"
+  },
+  "10000000-0000-0000-0000-000000000057": {
+    "source": "ŠÚKL SK",
+    "kind": "upstream_down",
+    "reason": "portal.sukl.sk's TLS certificate expired on 2026-12-16 23:59 UTC; requests are refused until ŠÚKL renews it. Last good run 2026-12-06.",
+    "since": "2026-12-16",
+    "review_by": "2027-01-15"
+  }
+}

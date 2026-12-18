@@ -8,10 +8,12 @@ Detectors NEVER mutate the database. They only read.
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from backend.scrapers.base_recall_scraper import _looks_like_drug_name
@@ -126,6 +128,31 @@ def detect_drug_pollution(db: Any | None = None) -> Finding:
 
 
 # ── Detector 2: silent / stale data sources ─────────────────────────────────
+# Sources stale for a verified upstream reason (regulator removed the page,
+# Cloudflare, missing credentials, host down). Shared with the admin pages so
+# the daily check and /admin/freshness agree. Fresh sources ignore this list;
+# upstream_down entries stop applying after their review_by date.
+_KNOWN_ISSUES_PATH = (
+    Path(__file__).resolve().parents[2] / "frontend" / "lib" / "admin" / "known-source-issues.json"
+)
+
+
+def _known_source_issues(now: datetime) -> dict[str, dict[str, Any]]:
+    try:
+        raw = json.loads(_KNOWN_ISSUES_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for sid, issue in raw.items():
+        if sid.startswith("_") or not isinstance(issue, dict):
+            continue
+        review_by = issue.get("review_by")
+        if review_by and now.date().isoformat() > review_by:
+            continue
+        out[sid] = issue
+    return out
+
+
 def detect_stale_sources(db: Any | None = None, max_hours: int = 36) -> Finding:
     db = db or get_supabase_client()
     name = "stale_data_sources"
@@ -143,13 +170,18 @@ def detect_stale_sources(db: Any | None = None, max_hours: int = 36) -> Finding:
                        detail=f"Supabase error: {exc}")
 
     now = datetime.now(timezone.utc)
+    known = _known_source_issues(now)
     stale: list[dict[str, Any]] = []
     never: list[dict[str, Any]] = []
+    known_issue: list[dict[str, Any]] = []
 
     for r in rows:
         ts = r.get("last_scraped_at")
         if not ts:
-            never.append(r)
+            if r["id"] in known:
+                known_issue.append({**r, "hours_since_scrape": None})
+            else:
+                never.append(r)
             continue
         try:
             scraped_at = _parse_ts(ts)
@@ -157,12 +189,28 @@ def detect_stale_sources(db: Any | None = None, max_hours: int = 36) -> Finding:
             continue
         threshold_h = max(int(r.get("scrape_frequency_hours") or 24), 24) + 12
         if (now - scraped_at) > timedelta(hours=threshold_h):
-            stale.append({
+            row = {
                 **r,
                 "hours_since_scrape": round((now - scraped_at).total_seconds() / 3600, 1),
-            })
+            }
+            (known_issue if r["id"] in known else stale).append(row)
+
+    known_samples = [
+        {"abbr": r["abbreviation"], "country": r["country_code"],
+         "hours_since_scrape": r["hours_since_scrape"],
+         "known_issue": known[r["id"]].get("kind")}
+        for r in known_issue
+    ]
 
     if not stale and not never:
+        if known_issue:
+            return Finding(
+                name, SEV_INFO,
+                f"No pipeline lag; {len(known_issue)} source(s) stale for a known upstream reason",
+                detail="See frontend/lib/admin/known-source-issues.json for each reason.",
+                metrics={"active_sources": len(rows), "known_issue": len(known_issue)},
+                samples=known_samples,
+            )
         return Finding(name, SEV_OK, "All active sources scraped recently",
                        metrics={"active_sources": len(rows)})
 
@@ -170,19 +218,22 @@ def detect_stale_sources(db: Any | None = None, max_hours: int = 36) -> Finding:
     return Finding(
         name,
         sev,
-        f"{len(stale)} stale source(s), {len(never)} never scraped",
+        f"{len(stale)} stale source(s), {len(never)} never scraped"
+        + (f" (+{len(known_issue)} with a known upstream issue)" if known_issue else ""),
         detail=(f"Sources not scraped within their frequency window + {max_hours}h "
                 "grace. Likely silent scraper failures or missing cron entries."),
         metrics={
             "active_sources": len(rows),
             "stale":          len(stale),
             "never_scraped":  len(never),
+            "known_issue":    len(known_issue),
         },
         samples=(
             [{"abbr": r["abbreviation"], "country": r["country_code"],
               "hours_since_scrape": r["hours_since_scrape"]} for r in stale[:10]] +
             [{"abbr": r["abbreviation"], "country": r["country_code"],
-              "hours_since_scrape": None} for r in never[:5]]
+              "hours_since_scrape": None} for r in never[:5]] +
+            known_samples
         ),
     )
 

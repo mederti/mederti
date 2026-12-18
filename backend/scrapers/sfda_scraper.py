@@ -1,419 +1,488 @@
 """
 SFDA Saudi Arabia Drug Shortage Scraper
 ---------------------------------------
-Source:  Saudi Food and Drug Authority - Drug Shortage List
-URL:     https://www.sfda.gov.sa/en/currentlyInShortageList
+Source:  Saudi Food and Drug Authority — "Currently in shortage" list
+URL:     https://www.sfda.gov.sa/ar/currentlyInShortageList
 
-The SFDA publishes a list of currently-in-shortage drugs on their website.
-This scraper fetches the Excel export (richest data: 10 columns including
-generic name, trade name, registration number, agent, manufacturer, reason,
-start date, and duration). Falls back to the paginated JSON search API if
-the Excel endpoint is unavailable.
+v2 (2026-12-17). SFDA rebuilt its website around 2026-08-07: the Excel export
+(/GetExcel.php?ftype=CurrentlyInShortage) and the JSON search API
+(/GetCurrentlyInShortageSearch.php) now return 404 and the English list page
+returns 500, so v1 never wrote a single Saudi row. The same data is still
+published, server-rendered, in Arabic, three levels deep:
+
+  1. List      /ar/currentlyInShortageList?page=N        (10 generics a page)
+               scientific name | availability | trade-name count | details link
+  2. Generic   /ar/details_data?nid=17594&id=<generic>   (trade-name links)
+  3. Product   /ar/shortage/17594?name=<generic>&id=<product id>
+               registration no, manufacturer, agent, then the product's own
+               current record (div#SDr): status, shortage start date, duration
+               in months, expected next shipment date, reason, update date.
+
+The product page also shows a "status timeline" (div#availabilityStatus). It
+is NOT reliable per product: for two IRATEN registrations (ids 6093/6180) it
+showed the same card, 6180's, on both pages, so it appears keyed by trade name.
+We keep it in raw_data for reference but take every field from div#SDr, which
+matches the product it belongs to.
+
+One event per product (1,648 product pages across 693 generics on
+2026-12-17; a handful have no start date — "لا يوجد" — and are skipped rather
+than given an invented one). Identity: IDENTITY_KEY="product_key" (the
+registration number, or SFDA's product id when a page has none), so two
+registrations of one molecule that went short on the same day stay two rows.
+
+Request volume: 72 list pages + ~690 generic pages + ~1,650 product pages.
+SFDA answers in 3–7 s a page, so the crawl uses 3 workers with a shared
+minimum gap between requests (≤ ~1 req/s overall) and takes ~45 min, plus up
+to two retry rounds (2 and 10 min cooldowns) for pages SFDA 500'd. It runs
+WEEKLY (railway/shortage_cron_daily/run.py), not daily.
+
+The list is the complete current list, so RECONCILE_ABSENT closes open SA rows
+the list no longer contains — but only when every page of the crawl was read;
+an incomplete crawl skips reconciliation rather than closing real shortages.
 
 Data source UUID:  10000000-0000-0000-0000-000000000043
-Country:           Saudi Arabia
-Country code:      SA
-Confidence:        70/100 (self-reported by pharmaceutical agents)
-
-Excel endpoint:  /GetExcel.php?ftype=CurrentlyInShortage
-JSON API:        /GetCurrentlyInShortageSearch.php?AgentName=&ScientificName=&...
-
-Cron:  Every 24 hours  (SFDA updates infrequently)
+Country:           Saudi Arabia (SA)
 """
 
 from __future__ import annotations
 
-import io
 import re
-from datetime import date, datetime, timezone
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
 from typing import Any
+from urllib.parse import parse_qs, quote, urlparse
+
+import httpx
+from bs4 import BeautifulSoup
 
 from backend.scrapers.base_scraper import BaseScraper, ScraperError
 from backend.utils.reason_mapper import map_reason_category
+
+SITE = "https://www.sfda.gov.sa"
+NID = "17594"
+
+# Arabic field labels on the product page → our keys
+_INFO_LABELS = {
+    "الاسم العلمي":   "scientific_name",
+    "الاسم التجاري":  "trade_name",
+    "رقم التسجيل":    "registration_no",
+    "الشركة المصنعة": "manufacturer",
+    "اسم الوكيل":     "agent",
+}
+_STATUS_LABELS = {
+    "حالة توفر المستحضر":            "availability",   # div#SDr
+    "حالة التوفر":                   "availability",   # timeline cards
+    "تاريخ بداية النقص":             "start_date",
+    "مدة النقص (بالأشهر)":           "duration_months",
+    "التاريخ المتوقع للشحنة القادمة": "expected_shipment_date",
+    "سبب النقص":                     "reason_ar",
+    "تاريخ التحديث":                 "update_date",
+}
+
+# SFDA's four shortage reasons. The list page's filter gives the English
+# labels; the product pages print the Arabic ones (exact strings seen
+# 2026-12-17 below; substring fallbacks after them for minor rewording).
+_REASONS_EXACT: dict[str, tuple[str, str]] = {
+    "مشكلة تسويقية/تصنيعية":       ("Commercial /Manufacturing Issue", "manufacturing_issue"),
+    "نقص عالمي":                   ("Global Shortage",                 "supply_chain"),
+    "مشاكل تنظيمية":               ("Regulations Related Issue",       "regulatory_action"),
+    "تغير الشركة المسوقة/الوكيل":   ("MAH/Agent Changed",               "supply_chain"),
+}
+_REASONS: list[tuple[str, str, str]] = [
+    # (arabic substring, English SFDA label, reason_category)
+    ("تسويقية",  "Commercial /Manufacturing Issue", "manufacturing_issue"),
+    ("تصنيعية",  "Commercial /Manufacturing Issue", "manufacturing_issue"),
+    ("عالمي",    "Global Shortage",                 "supply_chain"),
+    ("الوكيل",   "MAH/Agent Changed",               "supply_chain"),
+    ("صاحب",     "MAH/Agent Changed",               "supply_chain"),
+    ("تنظيمي",   "Regulations Related Issue",       "regulatory_action"),
+    ("التنظيم",  "Regulations Related Issue",       "regulatory_action"),
+    ("لوائح",    "Regulations Related Issue",       "regulatory_action"),
+    ("أنظمة",    "Regulations Related Issue",       "regulatory_action"),
+    ("الأنظمة",  "Regulations Related Issue",       "regulatory_action"),
+]
+_REASONS_EN: dict[str, str] = {
+    "commercial /manufacturing issue": "manufacturing_issue",
+    "commercial/manufacturing issue":  "manufacturing_issue",
+    "global shortage":                 "supply_chain",
+    "mah/agent changed":               "supply_chain",
+    "regulations related issue":       "regulatory_action",
+}
+
+# Availability → our status. "غير متوفر" = unavailable; "متوفر" = available.
+_UNAVAILABLE = ("غير متوفر", "unavailable", "not available")
+_AVAILABLE = ("متوفر", "available")
+
+
+def _text(el) -> str:
+    return re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip() if el else ""
+
+
+def _pairs(container) -> dict[str, str]:
+    """Two-cell <tr><td>label</td><td>value</td></tr> rows → {label: value}."""
+    out: dict[str, str] = {}
+    if container is None:
+        return out
+    for tr in container.find_all("tr"):
+        cells = tr.find_all(["td", "th"], recursive=False)
+        if len(cells) == 2:
+            out[_text(cells[0])] = _text(cells[1])
+    return out
+
+
+def _dmy(raw: str | None) -> str | None:
+    """SFDA dates are dd/mm/yyyy. Returns ISO date or None — never guesses."""
+    if not raw:
+        return None
+    m = re.fullmatch(r"\s*(\d{1,2})/(\d{1,2})/(\d{4})\s*", raw)
+    if not m:
+        return None
+    try:
+        return date(int(m.group(3)), int(m.group(2)), int(m.group(1))).isoformat()
+    except ValueError:
+        return None
 
 
 class SFDAScraper(BaseScraper):
     SOURCE_ID: str    = "10000000-0000-0000-0000-000000000043"
     SOURCE_NAME: str  = "Saudi Food and Drug Authority - Drug Shortage List"
-    BASE_URL: str     = "https://www.sfda.gov.sa/en/currentlyInShortageList"
+    BASE_URL: str     = f"{SITE}/ar/currentlyInShortageList"
     COUNTRY: str      = "Saudi Arabia"
     COUNTRY_CODE: str = "SA"
 
-    RATE_LIMIT_DELAY: float = 2.0
-    REQUEST_TIMEOUT: float  = 60.0   # SFDA can be slow
-    SCRAPER_VERSION: str    = "1.1.0"
+    REQUEST_TIMEOUT: float = 60.0
+    SCRAPER_VERSION: str   = "2.0.0"
 
-    EXCEL_URL: str = "https://www.sfda.gov.sa/GetExcel.php?ftype=CurrentlyInShortage"
-    JSON_API_URL: str = (
-        "https://www.sfda.gov.sa/GetCurrentlyInShortageSearch.php"
-        "?AgentName=&ScientificName=&RegistrationNo=&ShortageReason=&TradeName="
-    )
+    IDENTITY_KEY = "product_key"
+    RECONCILE_ABSENT = True
 
-    # Known SFDA shortage reasons -> reason_category
-    _REASON_MAP: dict[str, str] = {
-        "commercial /manufacturing issue": "manufacturing_issue",
-        "commercial/manufacturing issue":  "manufacturing_issue",
-        "commercial issue":                "manufacturing_issue",
-        "manufacturing issue":             "manufacturing_issue",
-        "global shortage":                 "supply_chain",
-        "mah/agent changed":               "supply_chain",
-        "mah changed":                     "supply_chain",
-        "agent changed":                   "supply_chain",
-        "regulations related issue":       "regulatory_action",
-        "regulations related":             "regulatory_action",
-        "other issue":                     "unknown",
-        "other":                           "unknown",
+    WORKERS: int = 3
+    MIN_GAP_S: float = 0.8      # minimum gap between request starts, all workers
+    MAX_ATTEMPTS: int = 4
+    # SFDA has bursts of 500s / half-rendered pages lasting minutes (dry run
+    # 2026-12-17: 34 pages 500'd for 4 attempts in one 10-min window, all fine
+    # when re-fetched later). Failed pages get a second pass after a cooldown.
+    # Live run 2: 20 pages still failed after one 120 s pass, so two rounds.
+    RETRY_COOLDOWNS_S: tuple[float, ...] = (120.0, 600.0)
+
+    DEFAULT_HEADERS = {
+        **BaseScraper.DEFAULT_HEADERS,
+        "Accept":          "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "ar,en;q=0.8",
     }
 
-    # -------------------------------------------------------------------------
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._gap_lock = threading.Lock()
+        self._next_slot = 0.0
+        self._client: httpx.Client | None = None
+        self._failures: list[str] = []
+        self._crawl_complete = False
+
+    # ─────────────────────────────────────────────────────────────────────
+    # HTTP
+    # ─────────────────────────────────────────────────────────────────────
+
+    def _wait_slot(self) -> None:
+        with self._gap_lock:
+            now = time.monotonic()
+            slot = max(now, self._next_slot)
+            self._next_slot = slot + self.MIN_GAP_S
+        if slot > now:
+            time.sleep(slot - now)
+
+    def _html(self, url: str) -> BeautifulSoup | None:
+        """GET with retry on network errors and 5xx (SFDA throws sporadic
+        500s that succeed on retry). Returns None after the last attempt and
+        records the URL as a failure."""
+        assert self._client is not None
+        for attempt in range(1, self.MAX_ATTEMPTS + 1):
+            self._wait_slot()
+            try:
+                r = self._client.get(url)
+                if r.status_code == 200:
+                    return BeautifulSoup(r.text, "lxml")
+                if r.status_code < 500 and r.status_code != 429:
+                    self.log.warning("SFDA non-retryable status", extra={"url": url, "status": r.status_code})
+                    break
+                err = f"HTTP {r.status_code}"
+            except httpx.HTTPError as exc:
+                err = str(exc) or type(exc).__name__
+            if attempt < self.MAX_ATTEMPTS:
+                time.sleep(min(30.0, 3.0 * 2 ** (attempt - 1)))
+            else:
+                self.log.info("SFDA fetch gave up (will retry later)", extra={"url": url, "error": err})
+        return None
+
+    def _map_with_retry(self, fn, items: list, label) -> list:
+        """pool.map(fn, items); items whose result is None are retried once,
+        one at a time, after a cooldown. Still-None items are recorded as
+        crawl failures (label(item) names them)."""
+        with ThreadPoolExecutor(max_workers=self.WORKERS) as pool:
+            results = list(pool.map(fn, items))
+        for cooldown in self.RETRY_COOLDOWNS_S:
+            failed = [i for i, r in enumerate(results) if r is None]
+            if not failed:
+                break
+            self.log.info("SFDA retry pass", extra={"what": label(items[failed[0]]).split(":")[0],
+                                                    "count": len(failed), "cooldown_s": cooldown})
+            time.sleep(cooldown)
+            for i in failed:
+                results[i] = fn(items[i])
+        for i, r in enumerate(results):
+            if r is None:
+                self._failures.append(label(items[i]))
+                self.log.warning("SFDA page failed after retry passes", extra={"page": label(items[i])})
+        return results
+
+    # ─────────────────────────────────────────────────────────────────────
     # fetch()
-    # -------------------------------------------------------------------------
+    # ─────────────────────────────────────────────────────────────────────
 
     def fetch(self) -> list[dict]:
-        """
-        Fetch SFDA shortage data.
+        self._failures = []
+        self._crawl_complete = False
+        started = time.monotonic()
+        with httpx.Client(headers=self.DEFAULT_HEADERS, timeout=self.REQUEST_TIMEOUT,
+                          follow_redirects=True) as client:
+            self._client = client
+            try:
+                generics = self._fetch_list()
+                if not generics:
+                    raise ScraperError("SFDA list returned no generics — layout changed or site down")
 
-        Strategy:
-        1. Try Excel download (richest data: 10 columns, ~1700 records).
-        2. Fall back to paginated JSON search API.
-        """
-        self.log.info("Scrape started", extra={
-            "source": self.SOURCE_NAME,
-            "url": self.BASE_URL,
-        })
+                product_lists = self._map_with_retry(
+                    self._fetch_generic, generics, lambda g: f"generic:{g['generic_id'].strip()}")
 
-        # Primary: Excel download
-        try:
-            return self._fetch_excel()
-        except Exception as exc:
-            self.log.warning(
-                "Excel fetch failed, falling back to JSON API",
-                extra={"error": str(exc)},
-            )
+                jobs: list[tuple[dict, dict]] = []
+                for g, prods in zip(generics, product_lists):
+                    if prods is None:
+                        continue
+                    # The list's count is not a product count (PREGABALIN: listed
+                    # 1, nine product links; it seems to count distinct trade
+                    # names), so more links than the count is normal. Fewer
+                    # means links were missed.
+                    if g["trade_name_count"] is not None and len(prods) < g["trade_name_count"]:
+                        self.log.warning("SFDA fewer products than listed count", extra={
+                            "generic": g["scientific_name"], "listed": g["trade_name_count"], "found": len(prods)})
+                        self._failures.append(f"count-short:{g['scientific_name']}")
+                    jobs.extend((g, p) for p in prods)
 
-        # Fallback: paginated JSON API
-        return self._fetch_json_api()
+                records = [r for r in self._map_with_retry(
+                    lambda gp: self._fetch_product(*gp), jobs,
+                    lambda gp: f"product:{gp[1]['product_id']}") if r]
+            finally:
+                self._client = None
 
-    def _fetch_excel(self) -> list[dict]:
-        """
-        Download and parse the SFDA Excel export.
-
-        Excel columns (as of Mar 2026):
-            SCIENTIFICNAME_EN, TRADENAME_EN, REGISTRATION_NO,
-            Manufacturer_Name, UPDATE_TIME, Agent,
-            SHORTAGE_TYPE_EN, SHORTAGE_START_DATE, duration,
-            SHORTAGE_REASON_EN
-        """
-        import openpyxl
-
-        self.log.info("Fetching SFDA Excel export", extra={"url": self.EXCEL_URL})
-        resp = self._get(self.EXCEL_URL)
-
-        wb = openpyxl.load_workbook(
-            io.BytesIO(resp.content),
-            read_only=True,
-            data_only=True,
-        )
-        ws = wb.active
-
-        # Read headers from row 1
-        headers: list[str] = []
-        for cell in ws[1]:
-            headers.append(str(cell.value or "").strip())
-
-        self.log.info("SFDA Excel headers", extra={"headers": headers, "rows": ws.max_row})
-
-        # Read data rows
-        records: list[dict] = []
-        for row in ws.iter_rows(min_row=2, values_only=True):
-            rec = {}
-            for h, v in zip(headers, row):
-                if h:
-                    rec[h] = v
-            # Skip completely empty rows
-            if any(v for v in rec.values() if v is not None and str(v).strip()):
-                records.append(rec)
-
-        wb.close()
-
-        self.log.info(
-            "SFDA Excel fetch complete",
-            extra={"records": len(records)},
-        )
+        self._crawl_complete = not self._failures
+        self.log.info("SFDA crawl done", extra={
+            "generics": len(generics), "products_listed": len(jobs), "products_read": len(records),
+            "failures": len(self._failures), "minutes": round((time.monotonic() - started) / 60, 1)})
+        if self._failures:
+            self.log.warning("SFDA crawl incomplete — reconciliation will be skipped",
+                             extra={"failures": self._failures[:20]})
+        if jobs and len(records) < 0.5 * len(jobs):
+            raise ScraperError(f"SFDA crawl read only {len(records)}/{len(jobs)} product pages")
+        # Stable order → stable content hash for raw_scrapes duplicate detection.
+        records.sort(key=lambda r: (r["scientific_name"], int(r["product_id"]) if r["product_id"].isdigit() else 0))
         return records
 
-    def _fetch_json_api(self) -> list[dict]:
-        """
-        Fetch all pages from the SFDA JSON search API.
+    def _fetch_list(self) -> list[dict]:
+        first = self._html(f"{self.BASE_URL}?page=0")
+        if first is None:
+            raise ScraperError("SFDA list page 0 unreachable")
+        pages = [int(m) for a in first.select("a[href*='page=']")
+                 for m in re.findall(r"[?&]page=(\d+)", a.get("href", ""))
+                 if "details_data" not in a.get("href", "")]
+        last = max(pages, default=0)
+        self.log.info("SFDA list pages", extra={"pages": last + 1})
 
-        The API returns paginated JSON with fields:
-            scientificnamE_EN, shortagE_TYPE_EN, shortagE_TYPE_AR,
-            tradeName_Count
-        Plus pagination metadata: currentPage, pageCount, pageSize, rowCount
-        """
-        self.log.info("Fetching SFDA JSON API", extra={"url": self.JSON_API_URL})
+        def page(n: int):
+            soup = self._html(f"{self.BASE_URL}?page={n}")
+            table = soup.find("table") if soup else None
+            return soup if table and table.select("tbody tr") else None
 
-        # First page to get pagination info
-        first_page = self._get_json(self.JSON_API_URL)
+        soups = [first] + self._map_with_retry(page, list(range(1, last + 1)), lambda n: f"list-page:{n}")
+        generics: list[dict] = []
+        seen: set[str] = set()
+        for n, soup in enumerate(soups):
+            if soup is None:
+                continue
+            table = soup.find("table")
+            for tr in table.select("tbody tr") if table else []:
+                tds = tr.find_all("td")
+                link = tr.find("a", href=re.compile(r"details_data"))
+                if len(tds) < 3 or not link:
+                    continue
+                generic_id = parse_qs(urlparse(link["href"]).query).get("id", [""])[0]
+                if not generic_id or generic_id in seen:
+                    continue
+                seen.add(generic_id)
+                count = _text(tds[2])
+                generics.append({
+                    "scientific_name":  _text(tds[0]),
+                    "generic_id":       generic_id,           # exact id SFDA uses in its URLs
+                    "list_availability": _text(tds[1]),
+                    "trade_name_count": int(count) if count.isdigit() else None,
+                })
+        return generics
 
-        if isinstance(first_page, dict):
-            page_count = first_page.get("pageCount", 1)
-            # Extract results from first page (key varies)
-            results_key = None
-            for key in ("results", "data", "items", "rows"):
-                if key in first_page and isinstance(first_page[key], list):
-                    results_key = key
-                    break
+    def _fetch_generic(self, g: dict) -> list[dict] | None:
+        base = f"{SITE}/ar/details_data?nid={NID}&id={quote(g['generic_id'], safe='/')}"
+        products: list[dict] = []
+        seen: set[str] = set()
+        page = 0
+        while True:
+            soup = self._html(base if page == 0 else f"{base}&page={page}")
+            if soup is None:
+                return None
+            new = 0
+            for a in soup.select("a[href*='/shortage/']"):
+                q = parse_qs(urlparse(a["href"]).query)
+                pid = q.get("id", [""])[0]
+                if pid and pid not in seen:
+                    seen.add(pid)
+                    new += 1
+                    products.append({"product_id": pid, "name_param": q.get("name", [g["generic_id"]])[0],
+                                     "listed_trade_name": _text(a)})
+            # Follow the details pager only if one exists and gave new rows.
+            more = soup.select_one(f"a[href*='details_data'][href*='page={page + 1}']")
+            if not more or not new:
+                # Every listed generic has at least one product; an empty
+                # page is a half-rendered response → retry later.
+                return products or None
+            page += 1
 
-            if results_key:
-                records = list(first_page[results_key])
-            else:
-                # The response might be the array directly wrapped with metadata
-                records = [
-                    {k: v for k, v in first_page.items()
-                     if k not in ("currentPage", "pageCount", "pageSize",
-                                  "rowCount", "firstRowOnPage", "lastRowOnPage")}
-                ]
-        elif isinstance(first_page, list):
-            records = list(first_page)
-            page_count = 1
-        else:
-            self.log.warning("Unexpected SFDA API response type")
-            return []
+    def _fetch_product(self, g: dict, p: dict) -> dict | None:
+        url = f"{SITE}/ar/shortage/{NID}?name={quote(p['name_param'], safe='/')}&id={p['product_id']}"
+        soup = self._html(url)
+        if soup is None:
+            return None
+        info_raw = _pairs(soup.select_one("#SD"))
+        current_raw = _pairs(soup.select_one("#SDr"))
+        if not info_raw or not current_raw:
+            # Seen in bursts during SFDA hiccups (200 with the tables
+            # missing); the page parses fine on a later fetch.
+            self.log.info("SFDA product page missing tables", extra={"url": url})
+            return None
+        info = {_INFO_LABELS[k]: v for k, v in info_raw.items() if k in _INFO_LABELS}
+        current = {_STATUS_LABELS[k]: v for k, v in current_raw.items() if k in _STATUS_LABELS}
+        timeline = []
+        hist = soup.select_one("#availabilityStatus")
+        for card in hist.select(".card") if hist else []:
+            fields = _pairs(card)
+            timeline.append({"header": _text(card.select_one(".card-header")),
+                             **{_STATUS_LABELS.get(k, k): v for k, v in fields.items()}})
+        reg = info.get("registration_no", "").strip()
+        return {
+            "product_id":        p["product_id"],
+            "product_key":       reg or f"sfda-id:{p['product_id']}",
+            "product_url":       url,
+            "scientific_name":   info.get("scientific_name") or g["scientific_name"],
+            "trade_name":        info.get("trade_name") or p["listed_trade_name"],
+            "registration_no":   reg,
+            "manufacturer":      info.get("manufacturer", ""),
+            "agent":             info.get("agent", ""),
+            **current,
+            "list_availability": g["list_availability"],
+            # Site-wide status timeline: NOT reliably this product's (see
+            # module docstring). Reference only — never read for fields.
+            "timeline_unreliable": timeline,
+        }
 
-        # Fetch remaining pages
-        if page_count > 1:
-            self.log.info(f"Fetching {page_count - 1} additional pages")
-            for page in range(2, page_count + 1):
-                try:
-                    url = f"{self.JSON_API_URL}&page={page}"
-                    page_data = self._get_json(url)
-                    if isinstance(page_data, dict) and results_key and results_key in page_data:
-                        records.extend(page_data[results_key])
-                    elif isinstance(page_data, list):
-                        records.extend(page_data)
-                except Exception as exc:
-                    self.log.warning(f"Failed to fetch page {page}", extra={"error": str(exc)})
+    def reconcile_absent(self, *, found: int, execute: bool = True) -> dict[str, Any]:
+        if not self._crawl_complete:
+            return {"skipped_reason": f"crawl incomplete ({len(self._failures)} failed fetches)"}
+        return super().reconcile_absent(found=found, execute=execute)
 
-        self.log.info(
-            "SFDA JSON API fetch complete",
-            extra={"records": len(records), "pages": page_count},
-        )
-        return records
-
-    # -------------------------------------------------------------------------
+    # ─────────────────────────────────────────────────────────────────────
     # normalize()
-    # -------------------------------------------------------------------------
+    # ─────────────────────────────────────────────────────────────────────
 
     def normalize(self, raw: list[dict]) -> list[dict]:
-        """Normalize SFDA records into standard shortage event dicts."""
-        self.log.info(
-            "Normalising SFDA records",
-            extra={"source": self.SOURCE_NAME, "raw_count": len(raw)},
-        )
-
-        normalised: list[dict] = []
-        skipped = 0
-        today = date.today().isoformat()
-
+        out: list[dict] = []
+        skipped: dict[str, int] = {}
         for rec in raw:
-            try:
-                result = self._normalise_record(rec, today)
-                if result is None:
-                    skipped += 1
-                    continue
-                normalised.append(result)
-            except Exception as exc:
-                skipped += 1
-                self.log.warning(
-                    "Failed to normalise SFDA record",
-                    extra={"error": str(exc), "rec": str(rec)[:200]},
-                )
+            ev, why = self._normalise_record(rec)
+            if ev:
+                out.append(ev)
+            else:
+                skipped[why] = skipped.get(why, 0) + 1
+        self.log.info("SFDA normalised", extra={"total": len(raw), "events": len(out), "skipped": skipped})
+        return out
 
-        self.log.info(
-            "Normalisation done",
-            extra={"total": len(raw), "normalised": len(normalised), "skipped": skipped},
-        )
-        return normalised
+    def _normalise_record(self, rec: dict) -> tuple[dict | None, str]:
+        generic = (rec.get("scientific_name") or "").strip()
+        if not generic:
+            return None, "no_generic"
+        # Real start date from the product page — never today's date.
+        start = _dmy(rec.get("start_date"))
+        if not start:
+            return None, "no_start_date"
 
-    def _normalise_record(self, rec: dict, today: str) -> dict | None:
-        """Convert a single SFDA record to a normalised shortage event dict."""
-        # -- Drug name extraction (Excel fields first, then JSON API fields) --
-        generic_name = (
-            rec.get("SCIENTIFICNAME_EN")
-            or rec.get("scientificnamE_EN")
-            or rec.get("Trade Name")
-            or rec.get("Drug Name")
-            or rec.get("Name")
-            or ""
-        )
-        if isinstance(generic_name, str):
-            generic_name = generic_name.strip()
-        else:
-            generic_name = str(generic_name).strip()
-
-        if not generic_name:
-            return None
-
-        # -- Trade / brand name --
-        trade_name = (
-            rec.get("TRADENAME_EN")
-            or rec.get("Trade Name")
-            or ""
-        )
-        if isinstance(trade_name, str):
-            trade_name = trade_name.strip()
-        else:
-            trade_name = str(trade_name).strip()
-
-        brand_names = [trade_name] if trade_name and trade_name != generic_name else []
-
-        # -- Shortage reason --
-        raw_reason = (
-            rec.get("SHORTAGE_REASON_EN")
-            or rec.get("Shortage Reason")
-            or rec.get("shortage_reason")
-            or ""
-        )
-        if isinstance(raw_reason, str):
-            raw_reason = raw_reason.strip()
-        else:
-            raw_reason = str(raw_reason).strip()
-
-        reason_category = self._map_reason(raw_reason)
-
-        # -- Start date (Excel has actual dates) --
-        raw_start = rec.get("SHORTAGE_START_DATE")
-        start_date = self._parse_date(raw_start) or today
-
-        # -- Update date --
-        raw_update = rec.get("UPDATE_TIME")
-        update_date = self._parse_date(raw_update)
-
-        # -- Registration number --
-        reg_number = str(rec.get("REGISTRATION_NO") or "").strip()
-
-        # -- Agent / manufacturer --
-        agent = str(rec.get("Agent") or rec.get("Agent Name") or "").strip()
-        manufacturer = str(rec.get("Manufacturer_Name") or rec.get("Manufacturer") or "").strip()
-
-        # -- Duration in months --
-        duration = rec.get("duration")
-        if isinstance(duration, (int, float)) and duration > 0:
-            duration_str = f"{int(duration)} months"
-        else:
-            duration_str = None
-
-        # -- Status --
-        shortage_type = str(
-            rec.get("SHORTAGE_TYPE_EN")
-            or rec.get("shortagE_TYPE_EN")
-            or "Currently in Shortage"
-        ).strip().lower()
-
-        if "resolved" in shortage_type:
-            status = "resolved"
-        elif "anticipated" in shortage_type or "expected" in shortage_type:
-            status = "anticipated"
-        elif "discontinu" in shortage_type:
-            status = "active"   # discontinuation = permanent shortage
-        else:
+        avail = (rec.get("availability") or "").strip().lower()
+        update = _dmy(rec.get("update_date"))
+        end_date = None
+        if any(u in avail for u in _UNAVAILABLE):
             status = "active"
+        elif any(a == avail or a in avail for a in _AVAILABLE):
+            # Product listed but reported available again: SFDA's update date
+            # is the date it recorded that.
+            status, end_date = "resolved", update
+        else:
+            return None, f"unknown_availability:{avail[:30]}"
 
-        # -- Build notes --
-        notes_parts: list[str] = []
-        if reg_number:
-            notes_parts.append(f"Registration: {reg_number}")
-        if agent:
-            notes_parts.append(f"Agent: {agent}")
-        if manufacturer:
-            notes_parts.append(f"Manufacturer: {manufacturer}")
-        if duration_str:
-            notes_parts.append(f"Duration: {duration_str}")
-        if update_date:
-            notes_parts.append(f"Last updated: {update_date}")
-        notes = "; ".join(notes_parts) or None
+        reason_ar = (rec.get("reason_ar") or "").strip()
+        reason_en, category = self._map_reason(reason_ar)
+        trade = (rec.get("trade_name") or "").strip()
+        expected = _dmy(rec.get("expected_shipment_date"))
+
+        notes = "; ".join(x for x in (
+            f"Registration: {rec['registration_no']}" if rec.get("registration_no") else "",
+            f"Agent: {rec['agent']}" if rec.get("agent") else "",
+            f"Manufacturer: {rec['manufacturer']}" if rec.get("manufacturer") else "",
+            f"Duration: {rec['duration_months']} months (SFDA)" if (rec.get("duration_months") or "").isdigit() else "",
+            f"Expected next shipment: {expected}" if expected else "",
+            f"SFDA last updated: {update}" if update else "",
+        ) if x) or None
 
         return {
-            "generic_name":              generic_name.title(),
-            "brand_names":               brand_names,
+            "generic_name":              generic.title(),
+            "brand_names":               [trade] if trade and trade.lower() != generic.lower() else [],
             "status":                    status,
             "severity":                  "medium",
-            "reason":                    raw_reason or None,
-            "reason_category":           reason_category,
-            "start_date":                start_date,
-            "source_url":                self.BASE_URL,
+            "reason":                    reason_en or reason_ar or None,
+            "reason_category":           category,
+            "start_date":                start,
+            "end_date":                  end_date,
+            "estimated_resolution_date": expected if status == "active" else None,
+            "source_url":                rec.get("product_url") or self.BASE_URL,
             "notes":                     notes,
             "source_confidence_score":   70,
             "raw_record":                rec,
-        }
-
-    # -------------------------------------------------------------------------
-    # Private helpers
-    # -------------------------------------------------------------------------
-
-    def _map_reason(self, raw: str) -> str:
-        """Map SFDA reason string to canonical reason_category."""
-        if not raw:
-            return "unknown"
-        lower = raw.strip().lower()
-        for key, cat in self._REASON_MAP.items():
-            if key in lower:
-                return cat
-        # Fallback to centralized mapper
-        return map_reason_category(raw)
+        }, ""
 
     @staticmethod
-    def _parse_date(raw: Any) -> str | None:
-        """Parse various SFDA date formats to ISO-8601 date string."""
-        if raw is None:
-            return None
-        if isinstance(raw, datetime):
-            return raw.date().isoformat()
-        if isinstance(raw, date):
-            return raw.isoformat()
-        raw_str = str(raw).strip()
-        if not raw_str or raw_str in ("-", "N/A", "null", "None"):
-            return None
-        try:
-            from dateutil import parser as dtparser
-            dt = dtparser.parse(raw_str)
-            return dt.date().isoformat()
-        except (ValueError, ImportError):
-            pass
-        return None
-
-    @staticmethod
-    def _extract_generic(trade_name: str) -> str:
-        """
-        Extract a generic-ish name from an SFDA trade name.
-
-        Examples:
-            "AUGMENTIN 1G TAB"          -> "Augmentin"
-            "PANADOL EXTRA 500MG/65MG"  -> "Panadol Extra"
-            "Metformin HCl 850mg"       -> "Metformin HCl"
-        """
-        if not trade_name:
-            return trade_name
-
-        # Strip common dosage suffixes: numbers followed by mg/g/ml/mcg/iu etc.
-        name = re.split(
-            r'\s+\d+[\.,]?\d*\s*(?:mg|g|ml|mcg|iu|%|tab|cap|inj|amp|vial)',
-            trade_name,
-            maxsplit=1,
-            flags=re.IGNORECASE,
-        )[0].strip()
-
-        # Remove trailing dosage form words
-        name = re.sub(
-            r'\s+(tablets?|capsules?|injection|solution|suspension|syrup|cream|ointment'
-            r'|drops?|inhaler|powder|patch|suppository|vials?|ampoules?)$',
-            '',
-            name,
-            flags=re.IGNORECASE,
-        ).strip()
-
-        return name.title() if name else trade_name.title()
+    def _map_reason(reason_ar: str) -> tuple[str | None, str]:
+        """Arabic SFDA reason → (English SFDA label, reason_category)."""
+        if not reason_ar:
+            return None, "unknown"
+        if reason_ar in _REASONS_EXACT:
+            return _REASONS_EXACT[reason_ar]
+        # Agent/MAH change before the commercial check: "المسوقة" (marketing
+        # company) appears in the agent-change label.
+        if "الوكيل" in reason_ar:
+            return "MAH/Agent Changed", "supply_chain"
+        for needle, en, cat in _REASONS:
+            if needle in reason_ar:
+                return en, cat
+        lower = reason_ar.lower()
+        for en, cat in _REASONS_EN.items():
+            if en in lower:
+                return reason_ar, cat
+        return None, map_reason_category(reason_ar)
 
 
 # -------------------------------------------------------------------------
@@ -424,65 +493,28 @@ if __name__ == "__main__":
     import json
     import os
     import sys
+    from collections import Counter
 
     from dotenv import load_dotenv
 
     load_dotenv()
 
-    dry_run = os.environ.get("MEDERTI_DRY_RUN", "0").strip() == "1"
-
-    if dry_run:
+    if os.environ.get("MEDERTI_DRY_RUN", "0").strip() == "1":
         from unittest.mock import MagicMock
 
-        print("=" * 60)
-        print("DRY RUN MODE  (MEDERTI_DRY_RUN=1)")
-        print("Fetches live SFDA data but makes NO database writes.")
-        print("Set MEDERTI_DRY_RUN=0 to run against Supabase.")
-        print("=" * 60)
-
+        print("DRY RUN (MEDERTI_DRY_RUN=1) — live SFDA fetch, no DB writes")
         scraper = SFDAScraper(db_client=MagicMock())
-
-        print("\n-- Fetching from SFDA ...")
         raw = scraper.fetch()
-        print(f"-- Raw records received : {len(raw)}")
-
-        print("-- Normalising records ...")
         events = scraper.normalize(raw)
-        print(f"-- Normalised events    : {len(events)}")
-
+        print(f"raw products: {len(raw)}  events: {len(events)}  failures: {len(scraper._failures)}")
         if events:
-            print("\n-- Sample event (first record, raw_record omitted):")
-            sample = {k: v for k, v in events[0].items() if k != "raw_record"}
-            print(json.dumps(sample, indent=2, default=str))
-
-            from collections import Counter
-
-            status_counts   = Counter(e["status"] for e in events)
-            severity_counts = Counter(e.get("severity") for e in events)
-            reason_counts   = Counter(e.get("reason_category") for e in events)
-
-            print("\n-- Status breakdown:")
-            for k, v in sorted(status_counts.items()):
-                print(f"   {k:25s} {v}")
-            print("\n-- Severity breakdown:")
-            for k, v in sorted(severity_counts.items()):
-                print(f"   {str(k):12s} {v}")
-            print("\n-- Reason category breakdown:")
-            for k, v in sorted(reason_counts.items()):
-                print(f"   {str(k):30s} {v}")
-
-        print("\n-- Dry run complete. No writes made to Supabase.")
+            print(json.dumps({k: v for k, v in events[0].items() if k != "raw_record"}, indent=2, ensure_ascii=False))
+        for field in ("status", "reason_category", "reason"):
+            print(field, dict(Counter(e.get(field) for e in events)))
+        print("Arabic reasons:", dict(Counter(r.get("reason_ar") for r in raw)))
+        print("Availability:", dict(Counter(r.get("availability") for r in raw)))
         sys.exit(0)
 
-    # -- Live run --
-    print("=" * 60)
-    print("LIVE RUN - writing to Supabase")
-    print("=" * 60)
-
-    scraper = SFDAScraper()
-    summary = scraper.run()
-
-    print("\n-- Scrape summary:")
+    summary = SFDAScraper().run()
     print(json.dumps(summary, indent=2, default=str))
-
     sys.exit(0 if summary["status"] in ("success", "duplicate") else 1)

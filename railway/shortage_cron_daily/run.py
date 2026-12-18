@@ -52,7 +52,7 @@ SHORTAGE_KEYS = [
     "cofepris",
     "sahpra",
     "nafdac",
-    "sfda",
+    # sfda: weekly (below) — a full crawl is ~1,900 slow HTML pages, ~40 min
     # Phase 10: Newly fixed scrapers (Mar 2026)
     "greece_eof",
     "turkey_titck",
@@ -95,6 +95,7 @@ WEEKLY_KEYS = {
     0: ["france_bdpm"],                 # ANSM BDPM refreshes ~weekly
     1: ["aifa_pricing", "mhra_gmdp"],   # AIFA transparency lists; MHRA GMP register
     2: ["spain_nomenclator"],           # Nomenclátor — Mac cron line was broken since Jun
+    3: ["sfda"],                        # SFDA: ~1,900-page Arabic HTML crawl (~40 min); v2 2026-12-17
 }
 
 # Quarterly API supply-chain jobs, 1st of Jan/Apr/Jul/Oct (UTC). Order

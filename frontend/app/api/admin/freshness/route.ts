@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { serverError } from "@/lib/security/errors";
 import { getSupabaseAdmin } from "@/lib/supabase/admin";
 import { requireAdmin } from "@/lib/admin-auth";
+import { judgeSource, type FreshnessStatus, type SourceIssue } from "@/lib/admin/source-status";
 
 export const dynamic = "force-dynamic";
 
@@ -28,6 +29,7 @@ const isHeadlineLike = (name: string | null | undefined): boolean => {
 };
 
 type SourceRow = {
+  id: string;
   abbreviation: string;
   country_code: string;
   region: string | null;
@@ -43,7 +45,8 @@ type SourceFreshness = {
   scrape_frequency_hours: number;
   last_scraped_at: string | null;
   hours_since_scrape: number | null;
-  status: "ok" | "stale" | "never";
+  status: FreshnessStatus;
+  issue: SourceIssue | null;
 };
 
 type HealthFinding = {
@@ -73,7 +76,6 @@ type HealthBlock = {
   history: Array<Pick<HealthRun, "id" | "run_at" | "runner" | "overall" | "errors" | "warnings">>;
 };
 
-const STALE_GRACE_HOURS = 12;
 
 export async function GET() {
   const ctx = await requireAdmin();
@@ -88,7 +90,7 @@ export async function GET() {
   const { data: sources, error: srcErr } = await admin
     .from("data_sources")
     .select(
-      "abbreviation, country_code, region, scrape_frequency_hours, last_scraped_at, is_active",
+      "id, abbreviation, country_code, region, scrape_frequency_hours, last_scraped_at, is_active",
     )
     .eq("is_active", true)
     .order("abbreviation");
@@ -99,28 +101,16 @@ export async function GET() {
 
   const enriched: SourceFreshness[] = (sources as SourceRow[] | null ?? []).map(
     (s) => {
-      if (!s.last_scraped_at) {
-        return {
-          abbreviation: s.abbreviation,
-          country_code: s.country_code,
-          region: s.region,
-          scrape_frequency_hours: s.scrape_frequency_hours,
-          last_scraped_at: null,
-          hours_since_scrape: null,
-          status: "never",
-        };
-      }
-      const scrapedAt = Date.parse(s.last_scraped_at);
-      const hours = (now - scrapedAt) / 3_600_000;
-      const threshold = Math.max(s.scrape_frequency_hours ?? 24, 24) + STALE_GRACE_HOURS;
+      const j = judgeSource(s, now);
       return {
         abbreviation: s.abbreviation,
         country_code: s.country_code,
         region: s.region,
         scrape_frequency_hours: s.scrape_frequency_hours,
         last_scraped_at: s.last_scraped_at,
-        hours_since_scrape: Number(hours.toFixed(1)),
-        status: hours > threshold ? "stale" : "ok",
+        hours_since_scrape: j.hours_since,
+        status: j.status,
+        issue: j.issue,
       };
     },
   );
@@ -130,6 +120,9 @@ export async function GET() {
     ok: enriched.filter((s) => s.status === "ok").length,
     stale: enriched.filter((s) => s.status === "stale").length,
     never_scraped: enriched.filter((s) => s.status === "never").length,
+    // Stale for a known upstream reason (gone, moved, blocked, needs
+    // credentials, down) — not counted as stale above.
+    known_issue: enriched.filter((s) => s.issue !== null).length,
   };
 
   // ── 2. Drug catalogue pollution count ──────────────────────────────────────

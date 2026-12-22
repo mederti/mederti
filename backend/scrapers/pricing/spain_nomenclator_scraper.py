@@ -15,6 +15,10 @@ Fields:  Código Nacional, product name, principio activo (INN), Precio venta al
          price_type=retail_public, EUR. Month-bucketed effective_date.
 
 Cadence: weekly cron (Sanidad refreshes monthly, ~25th).
+
+2026-12: Sanidad moved the page from /profesionales/ to /farmacia/. The old
+path now serves a "Contenido no disponible" redirect page (HTML), which is
+why every run after 2026-11-22 failed with "did not return CSV".
 """
 from __future__ import annotations
 
@@ -27,7 +31,7 @@ import httpx
 from backend.scrapers.pricing.base import PricingScraper
 
 HOST = "https://www.sanidad.gob.es"
-ENDPOINT = f"{HOST}/profesionales/nomenclator.do"
+ENDPOINT = f"{HOST}/farmacia/nomenclator.do"
 # displaytag export params: d-4015021-e=1 (CSV format), 6578706f7274=1 ("export")
 _SEARCH_PARAMS = {"metodo": "buscarProductos", "especialidad": "%%%"}
 _EXPORT_PARAMS = {**_SEARCH_PARAMS, "d-4015021-e": "1", "6578706f7274": "1"}
@@ -58,7 +62,7 @@ def _parse_price(s: str) -> float | None:
 class SpainNomenclatorScraper(PricingScraper):
     SOURCE_ID:    str = "10000000-0000-0000-0000-000000000103"
     SOURCE_NAME:  str = "Spain Nomenclátor de facturación (SNS)"
-    BASE_URL:     str = "https://www.sanidad.gob.es/profesionales/nomenclator.do"
+    BASE_URL:     str = "https://www.sanidad.gob.es/farmacia/nomenclator.do"
     COUNTRY:      str = "Spain"
     COUNTRY_CODE: str = "ES"
 
@@ -78,7 +82,11 @@ class SpainNomenclatorScraper(PricingScraper):
             resp.raise_for_status()
         ct = resp.headers.get("content-type", "")
         if "csv" not in ct:
-            raise RuntimeError(f"Nomenclátor export did not return CSV (content-type={ct})")
+            moved = "migrado" in resp.text[:20000]
+            raise RuntimeError(
+                f"Nomenclátor export did not return CSV (content-type={ct})"
+                + ("; Sanidad says the page has moved, update ENDPOINT" if moved else "")
+            )
         lines = resp.text.splitlines()
         self.log.info("Nomenclátor de facturación fetched", extra={"lines": len(lines)})
         return {"lines": lines}

@@ -17,6 +17,11 @@ dedup), so a run that overlaps a leftover Mac cron entry is harmless.
 
 Step 3 always runs, even if a scraper failed: a failing scraper is exactly
 what the quality check exists to report.
+
+Exit code = did the JOB work, not is the DATA clean. Railway shows any
+non-zero exit as "Crashed", so the run fails only when every scraper failed or
+the quality check crashed / could not save its result. Data problems it finds
+are reported on /admin/freshness.
 """
 import datetime as dt
 import subprocess
@@ -134,9 +139,11 @@ if __name__ == "__main__":
     quality = subprocess.run([
         sys.executable, "-m", "backend.health.daily_check",
         "--with-scenarios", "--persist", "--runner", "railway:shortage-cron-daily",
+        "--exit-on-run-failure",
     ])
+    if quality.returncode != 0:
+        print(f"daily_check did not complete: exit {quality.returncode}", file=sys.stderr)
 
-    # daily_check exits 1 on warnings; only scraper failures or quality
-    # *errors* (exit 2) should mark the Railway run as failed.
-    failed = scrape.returncode != 0 or quality.returncode >= 2
+    # run_all_scrapers exits non-zero only when every scraper failed.
+    failed = scrape.returncode != 0 or quality.returncode != 0
     sys.exit(1 if failed else 0)

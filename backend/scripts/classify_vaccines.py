@@ -35,58 +35,11 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-# "vaccine" in the languages our sources publish in. Stems, matched anywhere
-# in the text, so declensions match (vaccino, vacunas, vakcína, cepivo...).
-_VACCINE_WORDS = [
-    r"vaccin",            # en/fr/nl/it/ro/da/sv (vaccine, vaccin, vaccino)
-    r"vacun",             # es
-    r"vacin",             # pt (vacina)
-    r"impfstoff",         # de
-    r"vakzin",            # de (Vakzine)
-    r"vakc",              # cs/sk/hu/lt/lv (vakcína, vakcina)
-    r"vaksin",            # no/tr/id (vaksine, vaksin)
-    r"cepiv",             # sl (cepivo), hr (cjepivo)
-    r"rokote",            # fi
-    r"olt[óo]anyag",      # hu
-    r"szczepion",         # pl
-    r"b[óo]luefni",       # is
-    r"εμβ[όο]λι",         # el
-    r"疫苗", r"ワクチン", r"백신",
-    r"\btoxoid", r"toxo[iï]de", r"toksoid", r"tossoid",  # tetanus/diphtheria toxoid
-]
-_NAME_RE = re.compile("|".join(_VACCINE_WORDS), re.I)
-
-# Brands whose records often carry no vaccine word at all (e.g. a generic name
-# of "Pertactin" with brand "Boostrix"). Word-bounded, lowercase.
-_BRANDS = [
-    "boostrix", "infanrix", "pediarix", "pentacel", "vaxelis", "hexyon", "hexaxim",
-    "hexacima", "tetraxim", "repevax", "revaxis", "adacel", "daptacel", "quadracel",
-    "kinrix", "tdvax", "tenivac", "gardasil", "cervarix", "prevenar", "prevnar",
-    "pneumovax", "vaxneuvance", "synflorix", "capvaxive", "apexxnar", "fluarix",
-    "fluad", "vaxigrip", "vaxigriptetra", "influvac", "flucelvax", "fluenz", "flumist",
-    "efluelda", "fluzone", "supemtek", "flublok", "afluria", "engerix", "twinrix",
-    "havrix", "vaqta", "avaxim", "epaxal", "heplisav", "fendrix", "hbvaxpro",
-    "recombivax", "prehevbri", "alpharix", "priorix", "m-m-rvaxpro", "m-m-r", "mmrvaxpro", "proquad",
-    "varivax", "varilrix", "zostavax", "shingrix", "bexsero", "trumenba", "menveo",
-    "nimenrix", "menquadfi", "menactra", "penbraya", "rotarix", "rotateq",
-    "imovax", "rabipur", "verorab", "rabavert", "stamaril", "yf-vax", "typhim",
-    "vivotif", "typherix", "dukoral", "vaxchora", "ixiaro", "qdenga", "dengvaxia",
-    "comirnaty", "spikevax", "nuvaxovid", "vaxzevria", "jcovden", "vidprevtyn",
-    "bimervax", "abrysvo", "arexvy", "mresvia", "encepur", "fsme-immun", "ticovac",
-    "ixchiq", "vimkunya", "jynneos", "imvanex", "imvamune", "zabdeno", "mvabea",
-    "ervebo", "q-vax", "procomvax", "comvax", "act-hib", "hiberix", "pedvaxhib",
-    "menitorix", "polio sabin", "ipol", "bcg vaccine",
-]
-_BRAND_RE = re.compile(r"(?<![a-z0-9])(" + "|".join(re.escape(b) for b in _BRANDS) + r")(?![a-z0-9])", re.I)
-
-# Look-alikes that match the rules above but are not vaccines.
-_EXCLUDE_RE = re.compile(
-    r"oncotice|\btice\b|bcg[- ]?medac|intravesi|blase|bladder|"     # BCG immunotherapy
-    r"nirsevim|beyfortus|palivizum|synagis|clesrovim|enflonsia|"   # RSV antibodies
-    r"immunglobulin|immunoglobulin|antitoxin|"
-    r"vaccinotox|vaccininum|vaccinoclenz|vaccinium",               # homeopathic, bilberry/cranberry
-    re.I,
-)
+# The vaccine-signal patterns live in backend/utils/vaccine_types.py so the
+# scrapers' drug resolver applies the same test (see utils/drug_resolution.py).
+from backend.utils.vaccine_types import BRAND_RE as _BRAND_RE  # noqa: E402
+from backend.utils.vaccine_types import EXCLUDE_RE as _EXCLUDE_RE  # noqa: E402
+from backend.utils.vaccine_types import NAME_RE as _NAME_RE  # noqa: E402
 
 
 def classify(drug: dict) -> str | None:

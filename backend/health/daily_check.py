@@ -15,6 +15,11 @@ Exit codes:
     0  — all detectors OK
     1  — at least one warning
     2  — at least one error
+
+With --exit-on-run-failure (scheduled jobs), findings never set the exit code:
+    0  — the check ran, and was saved if --persist was given
+    3  — the check ran but could not be saved
+An unhandled crash exits 1, as any Python process does.
 """
 
 from __future__ import annotations
@@ -213,6 +218,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Save the run to data_health_runs (shown on /admin/freshness).")
     parser.add_argument("--runner", default=os.environ.get("MEDERTI_HEALTH_RUNNER", "manual"),
                         help="Label recorded with the persisted run.")
+    parser.add_argument("--exit-on-run-failure", action="store_true",
+                        help="Exit non-zero only if the check itself fails, not for its findings.")
     args = parser.parse_args(argv)
 
     t0 = time.time()
@@ -224,9 +231,10 @@ def main(argv: list[str] | None = None) -> int:
     source_counts = _split_source_counts(findings)
     _print_findings(findings)
 
+    persisted = True
     if args.persist:
-        ok = persist_run(findings, scenarios, source_counts, args.runner, time.time() - t0)
-        print(f"persisted to data_health_runs: {ok}")
+        persisted = persist_run(findings, scenarios, source_counts, args.runner, time.time() - t0)
+        print(f"persisted to data_health_runs: {persisted}")
 
     actionable = has_actionable(findings)
     should_email = not args.print and (args.force_email or actionable)
@@ -245,6 +253,9 @@ def main(argv: list[str] | None = None) -> int:
                 "OPS_ALERT_EMAIL not configured — health digest not sent",
                 extra={"actionable": actionable},
             )
+
+    if args.exit_on_run_failure:
+        return 0 if persisted else 3
 
     if any(f.severity == SEV_ERROR for f in findings):
         return 2
